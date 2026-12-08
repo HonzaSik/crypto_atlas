@@ -1,0 +1,1288 @@
+Almost every cryptographic mechanism quietly assumes that somewhere, somehow, a value was chosen **at random**: the AES key, the RSA primes $p$ and $q$, the ECDSA per-signature secret $k$, the IV of a CBC or GCM encryption, the salt of a password hash, the challenge in an authentication protocol. The mathematics of these schemes is proven secure *under the assumption* that those values are good. When the randomness fails, the strongest cipher becomes worthless: a 2048-bit RSA key generated from 15 bits of entropy can be found by trying 32 768 possibilities. This chapter explains where randomness comes from (true random number generators and entropy sources), how it is measured (Shannon and min-entropy), how raw noise is cleaned up (conditioning, whitening, entropy pools), how a little true randomness is stretched into a lot (PRNGs, CSPRNGs, DRBGs), which standardized designs exist (ANSI X9.17, Yarrow, Fortuna, NIST SP 800-90A, and the backdoored Dual_EC_DRBG), how generators fail in practice, and what statistical testing can and cannot tell you.
+
+<Callout type="note" title="Two vocabularies">
+
+The **lecture slides** speak of **TRNG** (true RNG), **PRNG** (pseudorandom number generator) and **CSPRNG** (cryptographically secure PRNG). The **Handbook** (course literature, Chapter 10) uses NIST-style names: **RBG** (random bit generator), **PRBG** (pseudorandom bit generator), also called **DRBG** (deterministic random bit generator). TRNG ≈ RBG; PRNG ≈ PRBG; a CSPRNG is a PRBG/DRBG that meets the cryptographic requirements. Both vocabularies may appear at the exam.
+
+</Callout>
+
+## Why crypto needs randomness
+
+### Where random values are used
+
+The slides group the uses into two families:
+
+- **Secrets** – keys and other values the attacker must not know: symmetric keys (AES, HMAC), asymmetric private keys (RSA primes, ECC private scalars), per-message secrets such as the ECDSA nonce $k$.
+- **Unique values** – identifiers and parameters whose job is to *prevent attacks* by making every computation different: nonces and IVs (unique encryption results), salts (make password-hash precomputation useless and increase attack complexity), challenges in authentication protocols (freshness, e.g. in TLS handshakes).
+
+The Handbook adds **padding bits** (random padding in RSA PKCS#1 v1.5 encryption, the salt in RSA-PSS signatures). Outside cryptography, random numbers serve simulations, lotteries, games, statistics, security tokens and procedural generation – where the requirements are usually much weaker.
+
+### Three requirements
+
+Different uses need different combinations of three distinct properties (Handbook §10.1):
+
+<Definition term="Unpredictability">
+
+An adversary cannot predict the random bits with probability significantly better than random guessing – not even after seeing other outputs of the same generator.
+
+</Definition>
+
+<Definition term="Uniqueness">
+
+A value must never repeat (under the same key / in the same context). Uniqueness can be achieved **deterministically** (a counter) or **probabilistically** (choose at random; repetition is unlikely as long as the number of values stays well below the birthday bound).
+
+</Definition>
+
+<Definition term="Secrecy">
+
+The value must stay hidden from the adversary. Essential for keys and per-message secrets, but **not** a property the generator provides: whether output must be kept secret depends on the application that consumes it.
+
+</Definition>
+
+| Value | Unpredictable | Unique | Secret |
+|---|---|---|---|
+| AES / HMAC key, RSA primes, ECDSA private key | yes | (implied) | **yes** |
+| ECDSA per-signature nonce $k$ | yes | **yes** (reuse leaks the private key) | **yes** |
+| CBC IV | **yes** | yes | no (sent in clear) |
+| AES-GCM IV (nonce) | not required | **yes – primary requirement** | no |
+| Authentication challenge | yes (freshness) | yes | no |
+| Salt (password hashing, RSA-PSS) | – | yes (ideally) | no (effectively public) |
+
+<Callout type="exam" title="Public ≠ predictable">
+
+"Whether a value is public says nothing about whether it must be unpredictable." The CBC IV is transmitted in clear, yet if an attacker can **predict the next IV**, a chosen-plaintext attack works (Handbook Exercise 10.1):
+
+The attacker saw $C^* = E_K(P^* \oplus IV^*)$ and wants to test a guess $g$ for $P^*$. Knowing the next IV $IV'$, it submits $P_1 = g \oplus IV^* \oplus IV'$. The encryptor returns $C_1 = E_K(P_1 \oplus IV') = E_K(g \oplus IV^*)$, which equals $C^*$ **iff** $g = P^*$. If $IV'$ is uniformly random and revealed only after $P_1$ is chosen, the attacker cannot cancel it. (This is the idea behind the BEAST attack on TLS 1.0.)
+
+</Callout>
+
+For **AES-GCM**, the critical requirement is uniqueness: reusing an IV under the same key lets an adversary recover the authentication key (Handbook) and – because GCM is CTR mode underneath – XOR two plaintexts together. A counter gives uniqueness for free; random IVs give it only with high probability.
+
+<Formula title="Birthday bound for random IVs / nonces">
+
+$$
+P[\text{some collision among } q \text{ random } n\text{-bit values}] \approx 1 - e^{-q^2/2^{n+1}} \approx \frac{q^2}{2^{n+1}} \quad (q \ll 2^{n/2})
+$$
+
+A collision becomes likely (≈ 39 % at $q = 2^{n/2}$, 50 % at $q \approx 1.18 \cdot 2^{n/2}$) after about $2^{n/2}$ values.
+
+**Worked example (GCM, 96-bit random IVs).** With $q = 2^{32}$ messages under one key: $P \approx 2^{64}/2^{97} = 2^{-33}$. This is why NIST limits GCM with random 96-bit IVs to $2^{32}$ messages per key.
+
+**Worked example (64-bit IVs).** $q = 2^{32}$ messages: $P \approx 1 - e^{-2^{64}/2^{65}} = 1 - e^{-1/2} \approx 0.39$. A 64-bit random IV is far too short for high-volume use.
+
+</Formula>
+
+<BirthdayCalculator />
+
+<KeyPoints>
+
+- RNGs produce **secrets** (keys, nonces $k$) and **unique values** (IVs, nonces, salts, challenges).
+- Three separate requirements: **unpredictability**, **uniqueness**, **secrecy** – each use needs its own combination.
+- Public values may still need unpredictability (CBC IV → chosen-plaintext attack if predictable).
+- GCM IV: uniqueness is the primary requirement; random IVs are safe only well below the birthday bound $2^{n/2}$.
+
+</KeyPoints>
+
+<Quiz ids={["rng-01", "rng-02", "rng-03"]} />
+
+## TRNG, PRNG and CSPRNG
+
+### True random number generators
+
+<Definition term="True random number generator (TRNG) / random bit generator (RBG)">
+
+A mechanism that outputs bits **selected uniformly at random and independently of one another**: each of the $2^n$ possible outputs of an $n$-bit request occurs with probability $2^{-n}$, regardless of what the device produced before (Handbook Def. 10.1). Real unpredictability can only come from a **physical process** whose outcome is not determined by an observable prior state.
+
+</Definition>
+
+The slides call the TRNG "the only true source of randomness", **but**:
+
+- it is often **slow** – crypto (e.g. a busy server) needs large amounts, fast;
+- its raw output is typically **biased or correlated** → needs **conditioning / whitening** (post-processing);
+- it is **not always present** (e.g. embedded devices, VMs);
+- its **quality varies** across sources and devices.
+
+### Pseudorandom number generators
+
+<Definition term="Pseudorandom number generator (PRNG) / PRBG / DRBG">
+
+A **deterministic** algorithm that expands a short **seed** into a long (but bounded) output sequence. It keeps an **internal state** between requests and updates it as output is produced or fresh entropy is injected. A PRNG **creates no unpredictability of its own** – it only stretches the unpredictability already in the seed.
+
+</Definition>
+
+PRNGs are fast, scalable and available everywhere, but they are **only as secure / unpredictable as their seed and state**: whoever knows the seed knows every output.
+
+<Definition term="Cryptographically secure PRNG (CSPRNG)">
+
+A PRNG whose output is **indistinguishable from uniformly random bits** to any computationally bounded adversary who does not know the seed or internal state – **even if the adversary has seen other outputs** of the generator. Slides add the required properties: unpredictable outputs, backtracking resistance and forward security / state-compromise recovery (see [CSPRNG security properties](#csprng-security-properties)). CSPRNGs are built from cryptographic primitives (hash, HMAC, block cipher, stream cipher) or from number-theoretic hard problems.
+
+</Definition>
+
+Why "computationally bounded"? The output is longer than the seed, so it **cannot** be truly uniform: an unbounded adversary could enumerate all seeds and check which one produces the observed output. Indistinguishability also implies unpredictability – a predictable generator would trivially be distinguishable (Handbook).
+
+<Compare title="TRNG vs PRNG" left="TRNG (RBG)" right="PRNG (DRBG)" rows={[
+  ["Source of randomness", "Physical process (noise, jitter, timing)", "Deterministic algorithm; randomness only from the seed"],
+  ["Entropy", "Creates new entropy", "Creates **no** entropy; output entropy ≤ seed entropy"],
+  ["Speed", "Slow, limited throughput", "Fast, scalable"],
+  ["Output quality", "Biased/correlated, needs conditioning", "Statistically uniform (if well designed)"],
+  ["Availability", "Not on every system; may fail or degrade", "Runs everywhere"],
+  ["Reproducibility", "Not reproducible", "Same seed → same sequence (useful for simulations)"],
+  ["Main risk", "Low/overestimated entropy, hardware failure, untrusted hardware", "Weak seed, small state, state compromise"],
+]} />
+
+<Compare title="Statistical PRNG vs CSPRNG" left="Ordinary (statistical) PRNG" right="CSPRNG" rows={[
+  ["Examples", "LCG (C `rand()`), LFSR, Mersenne Twister (Python `random`)", "Hash_DRBG, HMAC_DRBG, CTR_DRBG, ChaCha20 (Linux), Fortuna, BBS"],
+  ["Goal", "Good statistics, speed, long period", "Unpredictability against an adversary"],
+  ["Statistical tests", "Pass basic tests", "Pass tests"],
+  ["Given some outputs", "Internal state can be **reconstructed** → all outputs predicted", "State and other outputs remain hidden"],
+  ["Use for", "Simulations, games, Monte Carlo", "Keys, IVs, nonces, salts, challenges – anything security-relevant"],
+]} />
+
+### The hybrid architecture
+
+Neither type alone is enough: the TRNG has entropy but is slow and biased, the PRNG is fast but has no entropy. Every real system therefore combines them:
+
+```mermaid
+flowchart LR
+  T1["TRNG / entropy sources"] --> P["Entropy pool: collect + condition"]
+  P -->|"seed / reseed"| C["CSPRNG"]
+  C --> O["Fast secure output"]
+```
+
+<Definition term="Hybrid RNG design">
+
+**TRNG → entropy pool → (re)seed → CSPRNG → outputs.** The TRNG supplies true entropy, the pool collects and conditions it (reducing bias and correlation), and the CSPRNG expands it into fast, scalable output. "Best of both worlds": TRNG = entropy, CSPRNG = speed and scalability.
+
+</Definition>
+
+<Callout type="warning" title="Without a TRNG the system is deterministic">
+
+If no fresh entropy ever enters, the whole system is a deterministic machine: after a state compromise (or with a guessable seed) **all** values are predictable. A PRNG is only a *partial* solution for a missing TRNG.
+
+</Callout>
+
+<KeyPoints>
+
+- TRNG = physical randomness, slow, biased, not always available. PRNG = deterministic expansion of a seed, fast, no own entropy.
+- CSPRNG = output indistinguishable from random for bounded adversaries even given other outputs.
+- Never use statistical PRNGs (LCG, LFSR, Mersenne Twister, `rand()`) for secrets.
+- Standard architecture: TRNG → pool → CSPRNG.
+
+</KeyPoints>
+
+<Quiz ids={["rng-04", "rng-05", "rng-28"]} />
+
+## Entropy
+
+### Quality of randomness
+
+What makes randomness "good"? The slides list the factors that determine **quality = entropy**:
+
+- **Unpredictability / attack complexity** – the harder to guess, the higher the entropy;
+- **Uniformity / bias** – uniform distribution of 0s and 1s = higher quality;
+- **Independence / correlation** – less correlation between bits/blocks = higher quality.
+
+Secondary factors: **reliability / availability** (can the source always be used?) and **speed / throughput** (useful, but secondary to entropy).
+
+<Definition term="Entropy">
+
+A measure of **uncertainty / unpredictability** of a random variable, computed from the probability distribution of its outcomes. It must reflect both uniformity and independence. For a $k$-bit block, $H \in [0, k]$; $H = k$ exactly when every $k$-bit value has probability $2^{-k}$ (uniform and independent). High entropy → unpredictable → secure; low entropy → biased, predictable → insecure.
+
+</Definition>
+
+### Shannon entropy
+
+<Formula title="Shannon entropy">
+
+$$
+H(X) = -\sum_x p(x) \log_2 p(x)
+$$
+
+It is the **average** number of bits of uncertainty (the expected "surprise").
+
+- Fair coin, $p = 0.5$: $H = 1$ bit (maximum).
+- Biased coin, $p = 0.1$: $H = -0.1\log_2 0.1 - 0.9\log_2 0.9 \approx 0.332 + 0.137 = 0.47$ bit.
+
+The relation is **non-linear**: a coin that lands heads 90 % of the time still has almost half a bit of entropy.
+
+**Ideal case:** each $k$-bit block has probability $2^{-k}$ → $k$ bits of entropy; this holds for uniform + independent blocks of any size.
+
+</Formula>
+
+### Min-entropy
+
+Shannon entropy measures the *average* case. An attacker cares about the *worst* case: how likely is their **single best guess** to be right? The Handbook therefore uses min-entropy.
+
+<Definition term="Min-entropy">
+
+$$
+H_\infty(X) = -\log_2 \max_x \Pr(X = x)
+$$
+
+the negative base-2 logarithm of the probability of the **most likely** outcome. A source with $H_\infty = h$ bits is as hard to guess (with one guess) as a uniform $h$-bit value. Always $H_\infty(X) \le H(X)$, with equality iff $X$ is uniform on its support.
+
+</Definition>
+
+<Callout type="example" title="Handbook Example 10.3 – why min-entropy">
+
+A source emits a 512-bit sample: the **all-zero string with probability 1/2**, otherwise a uniformly random nonzero string.
+
+- Shannon: $H = 1 + \tfrac12 \log_2(2^{512}-1) \approx 257$ bits – seems plenty for a 128-bit key.
+- Min-entropy: $H_\infty = -\log_2 \tfrac12 = 1$ bit.
+
+An adversary who simply guesses "all zeros" wins **half the time**. Hashing one such sample does not help: the hash output is a single fixed value half the time.
+
+</Callout>
+
+<Compare title="Shannon entropy vs min-entropy" left="Shannon entropy $H$" right="Min-entropy $H_\infty$" rows={[
+  ["Formula", "$-\\sum p(x)\\log_2 p(x)$", "$-\\log_2 \\max_x p(x)$"],
+  ["Measures", "Average uncertainty", "Worst case: success of the best single guess"],
+  ["Relation", "$H \\ge H_\\infty$", "$H_\\infty \\le H$ (equal iff uniform)"],
+  ["Bit with $p(1)=0.6$", "0.971 bit", "0.737 bit"],
+  ["Used by", "Slides (entropy of blocks, coin examples)", "Handbook, NIST SP 800-90B (entropy sources)"],
+  ["Crypto relevance", "Can badly **overestimate** security", "Conservative – the right measure for key generation"],
+]} />
+
+### Worked calculations
+
+<Callout type="example" title="Entropy calculations">
+
+**1. Biased bit, $\Pr(1) = 0.6$.** $H = -0.6\log_2 0.6 - 0.4\log_2 0.4 \approx 0.971$; $H_\infty = -\log_2 0.6 \approx 0.737$.
+128 **independent** such bits: $H \approx 124.3$, $H_\infty \approx 94.3$ bits. (Entropies of independent samples add up.)
+
+**2. Uniform values.** A fair die: $\log_2 6 \approx 2.585$ bits. A uniform 128-bit key: $H = H_\infty = 128$ bits.
+
+**3. Passwords.** $L$ characters chosen **uniformly and independently** from an alphabet of $N$ symbols: $H = L \log_2 N$. 8 characters from 62 (a–z, A–Z, 0–9): $8 \log_2 62 \approx 47.6$ bits. 12 lowercase letters: $12\log_2 26 \approx 56.4$ bits. Human-chosen passwords have far less, because they are not uniform.
+
+**4. Brute force.** A secret with $h$ bits of (min-)entropy needs at most $2^h$ guesses, on average about $2^{h-1}$. At $10^9$ guesses/s, $2^{40}$ guesses take $\approx 1100$ s ≈ 18.3 minutes; $2^{56}$ take ≈ 2.3 years; $2^{128}$ is out of reach.
+
+**5. Distribution $(1/2, 1/4, 1/8, 1/8)$.** $H = 0.5\cdot1 + 0.25\cdot2 + 2\cdot0.125\cdot3 = 1.75$ bits; $H_\infty = 1$ bit.
+
+</Callout>
+
+<Formula title="Additivity – only for independent samples">
+
+$$
+H_\infty(X, Y) = H_\infty(X) + H_\infty(Y) \quad \text{if } X, Y \text{ independent}
+$$
+
+If $Y = X$ (perfect correlation), two samples with 1 bit of min-entropy each still give only **1 bit** together. Per-sample entropies may be **summed only for independent samples** (Handbook Ex. 10.9).
+
+</Formula>
+
+<EntropyCalculator />
+
+<Callout type="exam" title="Security = entropy, not length">
+
+"How secure is a generated key?" The effective security of a key is bounded by the **(min-)entropy of the seed it was derived from**, not by the key length. A 128-bit AES key derived from a 20-bit seed offers 20-bit security: the attacker brute-forces the seed, not the key. The slides put it as "Large state ≠ high entropy; a poorly seeded CSPRNG is still predictable."
+
+</Callout>
+
+### Why entropy is hard to estimate
+
+Entropy is a property of a **distribution**, but we only ever see a **finite sample** of outputs. Estimators therefore make assumptions, and those assumptions are where things go wrong:
+
+- **Block size matters.** For independent blocks the per-bit estimate is the same for every block size. For correlated data the estimate **depends on the block size**: the slide's data `10101100 10101100 11100011 11100011` looks perfect at block size 1 (balanced 0s/1s → maximal entropy per bit) but entropy is **significantly reduced** when measured in 16-bit blocks (each byte is repeated).
+- **Finding the independence scale** – which block size makes blocks independent? Unknown in general.
+- **Probability estimation** – measured frequencies deviate from the true probabilities because of the limited number of samples (rare outcomes are badly estimated).
+- There are "infinitely" many ways data can be correlated, and an estimator only checks some.
+
+<Callout type="danger" title="Entropy is often overestimated">
+
+An estimator sees only the correlations it looks for. Hidden structure (time-of-day patterns, repeated boot states, attacker-observable events) makes the real entropy lower than the estimate – and the security of everything downstream is bounded by the *real* value.
+
+</Callout>
+
+<KeyPoints>
+
+- Entropy = unpredictability; reflects uniformity and independence; $k$-bit block has $H \in [0,k]$.
+- Shannon $H = -\sum p\log_2 p$ (average); min-entropy $H_\infty = -\log_2 p_{\max}$ (best single guess). Crypto should use min-entropy; $H_\infty \le H$.
+- Biased coin $p=0.1$: 0.47 bit; fair coin: 1 bit. Password: $L\log_2 N$.
+- Entropies add only for independent samples. Key security ≤ seed entropy.
+- Entropy estimation is fragile (block size, sample size, unknown correlations) → usually **overestimated**.
+
+</KeyPoints>
+
+<Quiz ids={["rng-06", "rng-07", "rng-08", "rng-29"]} />
+
+## Entropy sources
+
+### Source quality
+
+<Definition term="Entropy source">
+
+An imperfect physical (or physically driven) source that provides **entropy** but whose raw output is biased, correlated and possibly changing over time (temperature, supply voltage, ageing). Raw output of an entropy source should **never be used directly** (Handbook).
+
+</Definition>
+
+The slides rank typical sources:
+
+| Quality | Sources |
+|---|---|
+| **High** | CPU jitter, hardware RNGs |
+| **Medium** | keyboard/mouse timing, disk, network interrupts |
+| **Low** | audio noise (biased, slow, not standard in Linux) |
+
+And the **problems on a PC**:
+
+- **Bias** – audio noise, power fluctuations;
+- **Correlation** – keyboard/mouse timing, uninitialized memory;
+- **Low entropy** – SSD latency, system clock, fan/thermal sensors;
+- **Unreliable / missing** – mouse input (servers have none), wireless interrupts;
+- **Slow throughput** – network interrupts, human input;
+- **Trust concerns** – hardware RNGs (TPM, Intel RDRAND, ARM TrustZone);
+- **Environment dependent** – GPU timing, thermal sensors, voltage noise.
+
+### Hardware-based generators
+
+Peripherals can be sampled: low-order bits of microphone audio or camera pixels, hard-disk rotational latency and seek time. They need no special hardware but are **poor primary sources** – the entropy rate is low and depends on circumstances the designer does not control (a camera with its lens cap on, a microphone in a silent room; a nearby adversary may observe or influence the input).
+
+Modern CPUs contain a dedicated entropy source. **Intel Secure Key** extracts entropy from on-chip thermal noise, conditions it in hardware and seeds an AES-based CTR DRBG. Two instructions:
+
+- **RDSEED** – conditioned output of the entropy source, intended for **seeding** another generator;
+- **RDRAND** – output of the on-chip DRBG, for general use.
+
+<Callout type="warning" title="Do not trust a black box alone">
+
+An on-chip RNG is fast and always available, but its behaviour **cannot be independently inspected** and a weakened design would be undetectable from outside. Prudent practice (Linux does this): **mix** its output into the pool as *one contribution* rather than using it directly – a faulty or subverted unit then degrades entropy gracefully instead of breaking security.
+
+</Callout>
+
+### Software-based generators
+
+An operating system observes events whose timing and content it cannot predict: high-resolution timing of interrupts, keystrokes, mouse/touchpad movements, network packet arrival times, I/O buffer contents, process scheduling delays. Each event gives **little** entropy, and how much is hard to measure and varies by machine and moment. A software RBG therefore **pools many events** (plus any hardware sources) and conditions the pool.
+
+### Health tests – NIST SP 800-90B
+
+NIST SP 800-90B specifies requirements for entropy sources:
+
+- the **min-entropy** of the source must be **estimated in advance** from data collected during design;
+- **start-up tests** run each time the source is initialized;
+- **continuous (health) tests** monitor the output during operation to detect failures as they arise.
+
+No test catches every failure, so a **safety margin** is added on top of the estimate. (SP 800-90A specifies the DRBGs; SP 800-90C how to combine 90B sources with 90A DRBGs.)
+
+<KeyPoints>
+
+- Sources differ: CPU jitter / HW RNG (high), user & device events (medium), audio (low).
+- PC problems: bias, correlation, low entropy, missing sources (servers, VMs), slow input, untrusted hardware.
+- RDSEED = conditioned entropy for seeding; RDRAND = DRBG output. Mix hardware RNGs into a pool, don't rely on them alone.
+- SP 800-90B: min-entropy estimate + start-up tests + continuous health tests.
+
+</KeyPoints>
+
+<Quiz ids={["rng-11", "rng-30"]} />
+
+## Conditioning and whitening
+
+<Definition term="Conditioning (whitening, post-processing)">
+
+A deterministic transformation of raw TRNG output intended to produce **uniform, independent** bits by removing bias and correlation. It **concentrates** the entropy of a longer input into a shorter output. It **cannot create entropy**: for any deterministic $f$, $H_\infty(f(X)) \le H_\infty(X)$.
+
+</Definition>
+
+Techniques from the slides:
+
+- **Von Neumann extractor** – removes bias of independent bits;
+- **Hash functions** – MD5, SHA-x, SHA-3 / SHAKE (variable output size);
+- **Block ciphers** – e.g. AES in counter mode;
+- **Other extractors** – XOR mixing, linear feedback.
+
+### Von Neumann extractor
+
+Take the raw bits in **non-overlapping pairs**:
+
+| Pair | Output |
+|---|---|
+| `01` | `0` |
+| `10` | `1` |
+| `00`, `11` | discard |
+
+**Why it works:** if each bit is 1 with (unknown) probability $p$ and bits are **independent**, then $\Pr[01] = (1-p)p = p(1-p) = \Pr[10]$. The two kept outcomes are equally likely, so every output bit is exactly unbiased.
+
+<Formula title="Von Neumann yield">
+
+A pair produces an output with probability $2p(1-p)$, so the expected number of output bits per **input bit** is $p(1-p)$.
+
+- Fair source $p = 0.5$: $0.25$ output bits per input bit (1000 → 250).
+- Biased source $p = 0.1$: $0.1 \cdot 0.9 = 0.09$ (1000 → 90).
+
+**Example:** input `10 01 11 00 10 01` → `1 0 – – 1 0` = `1010`.
+
+</Formula>
+
+The lab below runs the extractor on a simulated biased source, with an optional dependence that breaks its assumption.
+
+<VonNeumannLab />
+
+<Callout type="exam" title="Von Neumann trap">
+
+The extractor fixes **bias** only. If the input bits are **correlated** (not independent), the output is not guaranteed to be unbiased. It is also wasteful (at least 75 % of bits are lost) and the output rate is variable.
+
+</Callout>
+
+### Hash-based conditioning
+
+Concatenate many samples (ideally from several **independent** sources) and hash them to an $\ell$-bit output. To get close to uniform, the pool's min-entropy must comfortably exceed $\ell$; the Handbook's rule of thumb is **total min-entropy ≥ $2\ell$ bits**.
+
+<Callout type="example" title="Pool sizing">
+
+A source has $H_\infty = 0.737$ bit/sample (bit with $\Pr(1)=0.6$, independent samples). For a 256-bit seed we want $\ge 512$ bits of min-entropy: $512/0.737 \approx 694.7$ → **695 samples**, plus a safety margin.
+
+</Callout>
+
+### Conditioning compared (slide example)
+
+The slides condition a sequence of correlated **5-bit temperature readings** (Shannon entropy estimated at **3.61 bits per 5-bit block**; the maximum would be 5):
+
+| Method | Entropy per 5-bit block | Comment |
+|---|---|---|
+| Raw (concatenation) | 3.61 | biased, correlated |
+| XOR of three consecutive values | 3.79 | bias **reduced** |
+| Hash of three consecutive values | 4.99 | bias **destroyed**, distribution ≈ uniform |
+
+**But conditioning reduces size:** three input blocks give only one output block. And conditioning improves the *distribution*, it does **not create entropy**: the output looks uniform even if the input was guessable.
+
+<Callout type="danger" title="Uniform-looking ≠ unpredictable">
+
+Hashing hides bias from statistical tests – `SHA-256(counter)` looks perfectly random. A near-ideal histogram after hashing says nothing about whether an attacker can guess the input. Entropy must be assessed on the **raw** source, before conditioning (which is why SP 800-90B estimates entropy of the noise source).
+
+</Callout>
+
+<KeyPoints>
+
+- Conditioning = deterministic post-processing (von Neumann, hash, block cipher, XOR) → uniform output, shorter than input.
+- Conditioning **never increases min-entropy**; it only concentrates it.
+- Von Neumann: `01→0`, `10→1`, drop `00`/`11`; works for biased but **independent** bits; yield $p(1-p)$ per input bit.
+- Collect ≥ $2\ell$ bits of min-entropy for an $\ell$-bit conditioned output.
+- Slide example: 3.61 → XOR 3.79 → hash 4.99 bits per 5-bit block, at the cost of size.
+
+</KeyPoints>
+
+<Quiz ids={["rng-09", "rng-10", "rng-49"]} />
+
+## Entropy pools and mixing
+
+### TRNG problems and their solutions
+
+| Problem | Solution |
+|---|---|
+| Too slow for cryptographic demand | **PRNG** expands limited true randomness |
+| Biased / correlated output | **Entropy pool** + conditioning |
+| Limited availability | PRNG (partial solution only!) |
+| Entropy estimation issues → overestimation | Pool many weak sources (estimation errors remain) |
+
+<Definition term="Entropy pool">
+
+A buffer of internal state into which entropy from many (weak) sources is **mixed** over time, reducing bias and correlation. The pool is used to (re)seed a CSPRNG. Its security depends on the **entropy accumulated**, not on its size.
+
+</Definition>
+
+### How to mix fresh entropy
+
+Suppose the TRNG delivers blocks A, A, B, … (a block can repeat). How should the pool be updated: $\text{Pool} = F(\text{rnd}, ?)$?
+
+| Method | Update | Problem |
+|---|---|---|
+| Simple replacement | Pool = rnd | Throws away everything accumulated; pool never has more entropy than one block |
+| Replacement by hash | Pool = H(rnd) | Same: no accumulation; A, A gives the same pool twice |
+| XOR | Pool = Pool ⊕ rnd | A ⊕ A = 0: repeated (or attacker-chosen) input **cancels** previous input; linear |
+| **Hash chaining** | **Pool = H(Pool ‖ rnd)** | ✓ accumulates; every input changes the state; repeats do not cancel |
+
+```mermaid
+flowchart LR
+  P0["Pool"] --> H1["H"]
+  A1["new block A"] --> H1
+  H1 --> P1["Pool after A"]
+  P1 --> H2["H"]
+  A2["new block A"] --> H2
+  H2 --> P2["Pool after A,A"]
+  P2 --> H3["H"]
+  B1["new block B"] --> H3
+  H3 --> P3["Pool after A,A,B"]
+```
+
+The slide illustrates this with SHA-256: with $\text{Pool} = H(\text{new})$ the sequence A, A leaves the pool equal to $H(A)$ – the second A added nothing – while with $\text{Pool} = H(\text{Pool} \| \text{new})$ the pools after A, after A,A and after A,A,B are all different. With chaining, entropy accumulates, and an attacker who contributes inputs but does not know the pool cannot reduce the entropy already in it.
+
+### Operating-system pools
+
+The slides summarize OS implementations:
+
+- **Kernel entropy pool** (≈ 4096 bits), mixed with a cryptographic function:
+  - **Linux:** SHA-1 (old), SHA-256 + ChaCha20 (modern) per the slides; the Handbook describes the current kernel pool as conditioned with **BLAKE2s** feeding a **ChaCha20** generator.
+  - **Windows:** SHA-1 (legacy), AES + SHA-256 (CNG).
+- **Linux only:** an **entropy estimator** tracks available randomness and historically controlled blocking of `/dev/random`.
+- **Interfaces:**
+  - Linux: `/dev/random` (blocking), `/dev/urandom` (non-blocking), `getrandom()` system call;
+  - Windows: `CryptGenRandom` (legacy), `RtlGenRandom` / `SystemFunction036`, `BCryptGenRandom` (modern CNG API).
+
+<Callout type="note" title="Slides vs Handbook: /dev/random">
+
+The slides describe the classic Linux model: `/dev/random` **blocks** when the estimator says the pool is "empty", `/dev/urandom` never blocks. The Handbook describes the **current** kernel: `getrandom()` (default flags) and `/dev/random` block **only until the generator is seeded for the first time** (pool reaches an estimated 256 bits); `/dev/urandom` returns output immediately even from an uninitialized generator. **Once initialized, all three draw from the same ChaCha20 generator and offer identical security.** New code should prefer `getrandom()` – a system call cannot fail in the ways opening and reading a device file can (e.g. file-descriptor exhaustion, missing `/dev` in a chroot).
+
+</Callout>
+
+<Callout type="exam" title="Can an RNG run out of randomness?">
+
+Old view (blocking `/dev/random`): entropy is "consumed" by output. Modern view: once a CSPRNG has been seeded with enough entropy (e.g. 256 bits), it can produce practically unlimited output without becoming predictable – what matters is (1) enough entropy **before first use** (boot, VM clone) and (2) **reseeding** to recover from state compromise.
+
+</Callout>
+
+<Compare title="/dev/random vs /dev/urandom (current Linux, Handbook)" left="/dev/random, getrandom()" right="/dev/urandom" rows={[
+  ["Before first seeding (≈ 256-bit estimate)", "Blocks", "Returns output anyway (possibly weak!)"],
+  ["After initialization", "Same ChaCha20 generator", "Same ChaCha20 generator"],
+  ["Security after init", "Identical", "Identical"],
+  ["Recommendation", "`getrandom()` for new code", "Fine after boot; risky early at boot / in fresh VMs"],
+]} />
+
+<KeyPoints>
+
+- Pool collects many weak sources; reduces bias/correlation, but entropy estimation errors remain.
+- Mix with **Pool = H(Pool ‖ new)**; replacement loses entropy, XOR lets repeated/attacker input cancel.
+- Linux: `/dev/random`, `/dev/urandom`, `getrandom()`; Windows: `BCryptGenRandom` (CNG), legacy `CryptGenRandom`, `RtlGenRandom`.
+- Current Linux: blocking only until first seeding; then all interfaces are equally secure.
+
+</KeyPoints>
+
+<Quiz ids={["rng-12", "rng-13"]} />
+
+## PRNGs as state machines
+
+### Init, Update, Generate
+
+A PRNG is a **deterministic finite state machine**. The slides describe it with three functions:
+
+<Definition term="PRNG functions I, U, G">
+
+- **Init (I)** – seeding: $S_0 = \text{Init}(\text{seed})$;
+- **Update (U)** – state transition: $S_{i+1} = \text{Update}(S_i)$;
+- **Generate (G)** – output function: $O_i = \text{Generate}(S_i)$.
+
+The **seed defines all future outputs**; the **current internal state defines all next outputs**.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  seed["Seed"] -->|"I"| S0["S0"]
+  S0 -->|"U"| S1["S1"]
+  S1 -->|"U"| S2["S2"]
+  S2 -->|"U"| S3["..."]
+  S0 -->|"G"| O0["O0"]
+  S1 -->|"G"| O1["O1"]
+  S2 -->|"G"| O2["O2"]
+```
+
+### Cycles, tails and periods
+
+Because the state space is finite ($n$-bit state → at most $2^n$ states), the sequence of states must eventually **repeat**: every PRNG is eventually **periodic**, with period at most $2^n$. The slide "PRNG in general / improper design" shows a 4-bit PRNG as a graph and reveals typical design defects:
+
+- **different seeds can map to the same state** (Seed A and Seed B both lead to `1110`) → identical output sequences;
+- some states lie on a **tail** leading into a cycle (they are visited only once);
+- the state space may split into **several cycles** of different, possibly **short** lengths;
+- a **fixed point** $U(S) = S$ (Seed D: `1010` → `1010`) produces a **constant output** forever;
+- $G$ may map different states to the same output (`0001` appears twice) → outputs are not uniform.
+
+An ideal design has **one large cycle** through (almost) all states and a uniform output function – but for crypto, a long period is **not enough**: we also need unpredictability.
+
+### Small-state / low-entropy attack
+
+<Callout type="example" title="Slide attack: 16-bit state">
+
+**Setup:** PRNG with a small state (16 bits); the AES key is built from its outputs ($K = S_0 \| S_1 \| \dots \| S_8$); the attacker knows the ciphertext and the PRNG design (Kerckhoffs).
+
+**Attack:** for each of the $2^{16} = 65\,536$ possible states: generate the AES key, decrypt, check whether the plaintext makes sense. The correct state reveals the plaintext. The 128-bit key gives only **16-bit security**.
+
+**Lesson:** the attacker brute-forces the **state/seed**, not the key. Complexity = entropy of the seed, not key length or pool size.
+
+</Callout>
+
+```mermaid
+flowchart LR
+  S["Guess 16-bit state"] -->|"generate"| K["AES key"]
+  C["Ciphertext"] --> D["Decrypt"]
+  K --> D
+  D --> X{"Plaintext OK?"}
+  X -->|"no: next state"| S
+  X -->|"yes"| Done["Key and plaintext found"]
+```
+
+### Weak (non-cryptographic) PRNGs
+
+Fast generators with long periods are designed for **statistics**, not security. Their state can be **reconstructed from outputs** (slide numbers):
+
+| Generator | State | Outputs needed to reconstruct state |
+|---|---|---|
+| **LCG** (linear congruential, C `rand()`) | $n$-bit | **2–3** outputs |
+| **LFSR** | $n$-bit | **$2n$** output bits (Berlekamp–Massey) |
+| **MT19937** (Mersenne Twister, Python `random`) | ≈ 20 k bits (624 × 32-bit words) | **624** outputs |
+
+<Formula title="Breaking an LCG">
+
+$X_{i} = a X_{i-1} + c \bmod m$.
+
+- If $a, c, m$ are public: **one** output $X_n$ gives all subsequent values.
+- If only $m$ is known: from three consecutive outputs, subtracting the recurrences eliminates $c$:
+$$
+X_{n+2} - X_{n+1} \equiv a\,(X_{n+1} - X_n) \pmod m \;\Rightarrow\; a = (X_{n+2}-X_{n+1})(X_{n+1}-X_n)^{-1} \bmod m,\quad c = X_{n+1} - aX_n \bmod m.
+$$
+
+**Example ($m = 97$):** outputs 10, 53, 74. $X_1 - X_0 = 43$, $X_2 - X_1 = 21$, $43^{-1} \equiv 88 \pmod{97}$ (since $43\cdot 88 = 3784 = 39\cdot 97 + 1$). $a = 21 \cdot 88 \bmod 97 = 5$, $c = 53 - 5\cdot 10 = 3$. Next output: $5\cdot 74 + 3 = 373 \equiv 82$.
+
+</Formula>
+
+An **LFSR** is linear over GF(2): an $n$-bit LFSR has linear complexity at most $n$, and Berlekamp–Massey recovers the feedback polynomial and state from $2n$ consecutive output bits. Try a small one – the period of a 4-bit LFSR is at most $2^4 - 1 = 15$:
+
+<LfsrSimulator taps={[4,3]} seed="1001" />
+
+<Deep title="Random integers in a range: modular bias">
+
+To produce a uniform integer in $[0, n]$ from random bits (Handbook Ex. 10.3–10.4):
+
+- **Rejection sampling:** take $\ell = \lfloor\log_2 n\rfloor + 1$ bits, interpret as $x$; output $x$ if $x \le n$, otherwise discard and retry. Output is exactly uniform; each trial succeeds with probability $(n+1)/2^\ell > 1/2$, so fewer than 2 trials are expected.
+- **Modular method:** take $k \gg \ell$ bits and output $x \bmod (n+1)$. Not exactly uniform: small residues are over-represented. Example: a random byte mod 10 – since $256 = 25\cdot 10 + 6$, values 0–5 occur with probability $26/256$, values 6–9 with $25/256$. The statistical distance from uniform is below $2^{\ell-k}$, so $k \ge \ell + s$ makes it at most $2^{-s}$.
+
+Such biases are exactly what the slides mean by **distinguishing attacks (e.g. G = mod operation)**: a biased output can be distinguished from random, and biased secret nonces (e.g. DSA/ECDSA $k$) can even leak keys.
+
+</Deep>
+
+<KeyPoints>
+
+- PRNG = deterministic FSM: $S_0 = I(\text{seed})$, $S_{i+1}=U(S_i)$, $O_i = G(S_i)$; finite state → eventually periodic.
+- Bad designs: seeds colliding, short cycles, fixed points, non-uniform $G$.
+- Small state (16 bits) → brute-force $2^{16}$ states regardless of key length.
+- LCG: 2–3 outputs; LFSR: $2n$ bits (Berlekamp–Massey); MT19937: 624 outputs → full state recovery.
+
+</KeyPoints>
+
+<Quiz ids={["rng-14", "rng-15", "rng-39"]} />
+
+## CSPRNG security properties
+
+### Designing against attacks
+
+The slides pose four design questions and answer them:
+
+| Question | Answer |
+|---|---|
+| Seed and state size? | **Entropy ≥ 128 bits** (state size alone is not enough) |
+| Securing **future** keys (from observed outputs)? | **Irreversible $G$** – outputs must not reveal the state |
+| Securing **past** keys (after state compromise)? | **Irreversible $U$** – the current state must not reveal earlier states |
+| Recovering a **compromised** system? | **Reseeding** with fresh entropy |
+
+And: **use only a CSPRNG for secrets!** $U$ or $G$ must be cryptographic (block cipher, hash, HMAC); an entire stream cipher (ChaCha20, Salsa20) can serve as a CSPRNG.
+
+### State compromise
+
+The internal state can leak in more ways than one expects (Handbook): a freshly booted device seeds before its pool has filled (seed guessable); a seed file on disk is read by an attacker; a **VM snapshot** contains the generator state – and **every VM restored from the same snapshot** produces the same output, so identical keys/nonces appear on supposedly independent machines even with no attacker present.
+
+<Definition term="Backtracking resistance">
+
+An adversary who learns the internal state at time $t$ cannot recover any output produced **before** $t$. Achieved by a **one-way (irreversible) state update $U$**. Protects already-used keys after a compromise.
+
+</Definition>
+
+<Definition term="Prediction resistance">
+
+An adversary who learns the internal state at time $t$ cannot predict outputs produced **after** $t$ – a particular output is safe even if the state was compromised just before it. Requires **reseeding with fresh entropy at the start of the generate request** itself (NIST SP 800-90A); no deterministic update can provide it.
+
+</Definition>
+
+<Definition term="Recovery from state compromise">
+
+Weaker than prediction resistance: after a compromise, the generator becomes unpredictable again **after the next reseed** (e.g. periodic reseeding every $R$ requests or every 60 s). Outputs between the compromise and the reseed are exposed.
+
+</Definition>
+
+<Compare title="Backtracking vs prediction resistance" left="Backtracking resistance" right="Prediction resistance" rows={[
+  ["Protects", "**Past** outputs (before compromise)", "**Future** outputs (after compromise)"],
+  ["Mechanism", "One-way update $U$ (hash, rekeying, fast key erasure)", "Fresh entropy (reseed) before generating"],
+  ["Deterministic design can achieve it?", "Yes", "No – needs new entropy"],
+  ["Slide phrasing", "Irreversible $U$ secures past AES keys", "Reseeding for a compromised system"],
+]} />
+
+<Callout type="warning" title="Terminology varies">
+
+The slides list CSPRNG properties as "unpredictable outputs, **backtracking resistance**, **forward security**". In much of the literature **forward security** (forward secrecy) means the *same* thing as backtracking resistance – earlier outputs stay secret after a later compromise – while protection of *future* outputs is called **backward security**, **break-in recovery** or (NIST) **prediction resistance**. At the exam, always say **which direction** (past or future outputs) you mean and **how** it is achieved.
+
+</Callout>
+
+### Cryptanalytic attacks on PRNGs
+
+The slides (following the classic taxonomy of Kelsey, Schneier, Wagner and Hall) distinguish:
+
+- **Direct (cryptanalytic) attacks** – distinguish PRNG output from random; require observable outputs; often based on cryptanalysis of the underlying primitive.
+- **Input-based attacks** – exploit (known or chosen) PRNG inputs to bias outputs. Example: the **FIPS 186 PRNG with chosen $y_i$** (optional input used directly). The attack fails if inputs are **hashed** before use.
+- **State-compromise attacks** – after learning the state, predict outputs. Example: the **ANSI X9.17 PRNG with compromised key** $K$ – it never recovers, because $K$ is never changed and the only fresh input is a timestamp.
+
+Good design **expects compromise** and mixes small entropy increments into the state. But: between requests only a little entropy arrives, and an **attacker can force frequent outputs**. Then each small increment (say 10 bits) can be brute-forced separately by comparing with the next output – the **iterative guessing** attack. **Solution: continuous entropy pooling** – collect entropy in a pool and reseed only with a large chunk at once ("catastrophic reseeding"), so the attacker must guess all of it together.
+
+<Callout type="exam" title="Three attack classes on RNGs (slides)">
+
+1. **Low entropy** (VMs, embedded, cold start): poor seeding, small state, entropy overestimation → brute force. *Fix:* add enough entropy.
+2. **State compromise** (leaks, backdoors): leaked internal state → predict outputs. *Fix:* protect seed/state, one-way update, reseed with enough entropy and frequency.
+3. **Distinguishing attacks** (e.g. $G$ = mod operation → bias): output distinguishable from a good RNG → can be extended to other problems. *Fix:* proper design – large period, uniform distribution, etc.
+
+</Callout>
+
+<Formula title="Low-entropy pool attack">
+
+Pool with low entropy (cold start, VM clone, attacker forcing early outputs) → CSPRNG seeded from it has a weak state. Attack: **brute-force the probable pool values** – complexity is $2^{H_\infty}$ (entropy), **not** $2^{\text{pool size}}$ – and verify each candidate against observed outputs. Debian OpenSSL: ≈ 15 bits → $2^{15} = 32\,768$ candidates.
+
+</Formula>
+
+<KeyPoints>
+
+- Design: entropy ≥ 128 bits; irreversible $G$ (outputs don't reveal state); irreversible $U$ (past safe); reseeding (recovery).
+- Backtracking resistance = past safe (one-way update). Prediction resistance = future safe (fresh entropy before output). Recovery = safe after next reseed.
+- Attack classes: direct, input-based, state compromise; iterative guessing → reseed with large entropy chunks (pooling).
+
+</KeyPoints>
+
+<Quiz ids={["rng-16", "rng-17", "rng-21"]} />
+
+## CSPRNG constructions
+
+### Families
+
+| Family | $U$ | $G$ | Examples |
+|---|---|---|---|
+| Stream cipher | entire generator | | ChaCha20, Salsa20 (Linux `getrandom`) |
+| Block cipher (CTR, OFB, CFB) | counter + 1 | AES | CTR_DRBG, ANSI X9.17, Fortuna |
+| Hash-based | hash | hash | Hash_DRBG |
+| HMAC-based | HMAC | HMAC | HMAC_DRBG |
+| Number-theoretic | modular update | extract bits | RSA PRNG, Blum Blum Shub |
+
+The three symmetric NIST designs come from **NIST SP 800-90A**: **Hash_DRBG, HMAC_DRBG, CTR_DRBG** – with standardized reseeding and backtracking/prediction resistance. The Handbook presents simplified versions, plus the ChaCha20 generator of Linux.
+
+### Hash_DRBG, built in three attempts
+
+The Handbook derives Hash_DRBG step by step, fixing one weakness at a time. Let $H$ be a hash with $\ell$-bit output (e.g. SHA-256, $\ell = 256$; state length $L = 440$).
+
+**Attempt 1 – hash a counter.** $V = H'(\text{seed})$; each request outputs $H(V)$, then $V \leftarrow V+1$. Outputs $H(V), H(V+1), \dots$ look random **as long as $V$ is secret**. But if the attacker learns $V$, all **earlier** outputs $H(V-1), H(V-2), \dots$ follow: **no backtracking resistance** – one compromise exposes everything ever generated.
+
+**Attempt 2 – one-way update.** After each request: $W \leftarrow H(\texttt{0x03} \| V)$, $V \leftarrow V + W \bmod 2^L$. Since $H$ is one-way, the old $V$ cannot be recovered → **backtracking resistance**. But the update is deterministic: whoever knows $V$ computes all **future** outputs.
+
+**Attempt 3 – reseeding.** No deterministic rule can fix that; fresh entropy must be injected. A reseed counter $R$ triggers a reseed $V \leftarrow H'(\texttt{0x01}\|V\|\text{new\_seed})$ once $R$ exceeds `reseed_interval` (SP 800-90A allows up to $2^{48}$ requests). This gives **recovery from state compromise**. Adding an optional reseed **at the start** of a request would give **prediction resistance**.
+
+```text
+Hash-based PRBG (Handbook Alg. 10.1, simplified Hash_DRBG)
+Init:      V <- H'(seed); R <- 1
+Generate(N):                      // N <= 2^19 bits
+  if R > reseed_interval: V <- H'(0x01 || V || new_seed); R <- 1
+  data <- V; r <- empty
+  while len(r) < N: r <- r || H(data); data <- data + 1 mod 2^L
+  W <- H(0x03 || V); V <- V + W + R mod 2^L; R <- R + 1
+  return leftmost N bits of r
+```
+
+The constants `0x00`, `0x01`, `0x03` (taken from SP 800-90A) provide **domain separation**: different hash calls never get identical inputs.
+
+### HMAC_DRBG
+
+State: HMAC key $K$, value $V$ (both $\ell$ bits), reseed counter $R$. HMAC absorbs inputs of any length, so no derived hash $H'$ is needed.
+
+```text
+HMAC-based PRBG (Handbook Alg. 10.2, simplified HMAC_DRBG)
+Init:     K <- 0x00...00; V <- 0x01...01; R <- 1; (K,V) <- Update(K,V,seed)
+Update(K,V,data):
+  K <- HMAC_K(V || 0x00 || data); V <- HMAC_K(V)
+  if data empty: return (K,V)
+  K <- HMAC_K(V || 0x01 || data); V <- HMAC_K(V); return (K,V)
+Generate(N):
+  if R > reseed_interval: (K,V) <- Update(K,V,new_seed); R <- 1
+  while len(r) < N: V <- HMAC_K(V); r <- r || V
+  (K,V) <- Update(K,V,empty); R <- R + 1
+  return leftmost N bits of r
+```
+
+Backtracking resistance comes from the **Update after every request**: the new $K$ is an HMAC output under the old key, which cannot be inverted. Recovery comes from reseeding.
+
+### CTR_DRBG
+
+A block cipher $E$ (AES: block $L = 128$, key $\ell \in \{128,192,256\}$) in **counter mode**. State: key $K$, counter $V$, reseed counter $R$.
+
+```mermaid
+flowchart LR
+  V["counter V"] --> I1["V+1"] --> E1["E_K"] --> O1["output block"]
+  V --> I2["V+2"] --> E2["E_K"] --> O2["output block"]
+  O2 -.-> U["after request: Update derives new K and V from further E_K blocks"]
+```
+
+- Generate: output $E_K(V+1), E_K(V+2), \dots$; afterwards **Update** encrypts further counter values to produce a **fresh key and counter** (backtracking resistance: the old $K$ is discarded).
+- **No conditioning step:** seed material is only XORed into a keystream inside Update, so seed and new_seed must already be **full-entropy strings of exactly $\ell + L$ bits** (e.g. 256 bits for AES-128), produced by a conditioner.
+- Intel's RDRAND is an AES-based CTR DRBG of this kind.
+
+<Callout type="note" title="Why request sizes are limited">
+
+A block cipher is a permutation: under one key, $E_K(V+1), E_K(V+2), \dots$ **never repeat**, whereas truly random 128-bit blocks would collide after about $2^{64}$ blocks (birthday). So $2^{64}$ blocks ($2^{71}$ bits) of AES-CTR output are distinguishable from random (Handbook Ex. 10.12). DRBGs cap requests ($N \le 2^{19}$ bits) and rekey after every request.
+
+</Callout>
+
+### ChaCha20 generator and fast key erasure (Linux)
+
+The generator behind Linux `getrandom()` uses ChaCha20 with a 256-bit key $K$ (64-byte output blocks). The **entropy pool is conditioned with BLAKE2s**; once the pool holds an estimated 256 bits, it seeds $K$.
+
+Each request:
+
+1. reseed if more than **60 s** since the last reseed (more often during boot): $K \leftarrow H(K \| \text{new\_seed})$ (simplified);
+2. copy $K' \leftarrow K$, compute the first block $b = \text{ChaCha20}_{K'}(0, \text{ctr}=0)$;
+3. **the first 256 bits of $b$ immediately overwrite $K$** – the key for the next request;
+4. the remaining 256 bits start the output; more blocks under $K'$ if needed;
+5. **securely erase $K'$**.
+
+<Definition term="Fast key erasure">
+
+After each request the generator replaces its key with fresh output of the cipher **before** returning data, and erases the working key. The retained key never produced any returned output and ChaCha20 cannot be run backwards → a later state compromise reveals nothing about earlier outputs (**backtracking resistance**), provided $K'$ is erased from all memory. (Notion due to D. J. Bernstein.)
+
+</Definition>
+
+### Extra inputs of the SP 800-90A DRBGs
+
+- **Personalization string** (optional, at instantiation; e.g. a timestamp or protocol identifier) – distinguishes instances sharing one entropy source.
+- **Nonce** (required, at instantiation) – makes two instances unlikely to coincide even if the same entropy input is drawn twice (e.g. many devices seeding at first boot from a weak source).
+- **Additional input** (optional, on generate/reseed) – mixes in further data, possibly fresh entropy.
+- Hash_DRBG also adds a seed-derived constant $C$ to each update, so equal states of two instances with different seeds diverge again.
+
+### Number-theoretic generators
+
+<Definition term="RSA PRNG">
+
+Setup: $N = pq$, $e$ with $\gcd(e, \varphi(N)) = 1$. Seed $S_0 \in \{2, \dots, N-2\}$. Update $S_i = S_{i-1}^e \bmod N$. Output $O_i = \text{LSB}(S_i)$ (or a few low bits). Faster with small $e$ (e.g. $e = 3$).
+
+</Definition>
+
+<Definition term="Blum Blum Shub (BBS)">
+
+Setup: $N = pq$ with $p \equiv q \equiv 3 \pmod 4$ (Blum integer). Seed $S_0$ coprime to $N$ (in the standard description, $S_0 = s^2 \bmod N$ is a quadratic residue). Update $S_i = S_{i-1}^2 \bmod N$. Output $O_i = \text{LSB}(S_i)$ (or a few bits). **Provably secure** assuming the quadratic residuosity problem / factoring is hard. Very strong guarantees but **slow** – one modular squaring per output bit or few bits.
+
+</Definition>
+
+<Callout type="note" title="Slide note on RSA PRNG security">
+
+The slides state "Provable security only with Micali–Schnorr (RSA assumption)" and mention the **Micali–Schnorr** modification as a way to make it faster. In the original Handbook of Applied Cryptography (§5.5.2), the basic RSA generator (outputting the LSB) is proven secure under the RSA assumption, and Micali–Schnorr is an **efficiency improvement** (many output bits per exponentiation) proven under a stronger assumption. Safe exam answer: RSA PRNG and BBS are number-theoretic, **provably secure under hardness assumptions (RSA / factoring)**, but **slow**.
+
+</Callout>
+
+<Compare title="Symmetric-primitive DRBGs vs number-theoretic PRNGs" left="Hash/HMAC/CTR/ChaCha20 DRBG" right="RSA PRNG, BBS" rows={[
+  ["Speed", "Fast (often hardware support)", "Very slow (modular exponentiation per few bits)"],
+  ["Security argument", "Primitive behaves like random function/permutation", "Reduction to RSA / factoring (quadratic residuosity)"],
+  ["Use in practice", "Standard (SP 800-90A, OS kernels)", "Mostly theoretical / special purpose"],
+]} />
+
+<KeyPoints>
+
+- CSPRNG families: stream cipher, block cipher (CTR/OFB/CFB), hash, HMAC, number-theoretic.
+- SP 800-90A: Hash_DRBG, HMAC_DRBG, CTR_DRBG (Dual_EC_DRBG withdrawn).
+- Hash_DRBG story: counter → no backtracking resistance; one-way update → backtracking OK but future predictable; reseeding → recovery; reseed at request start → prediction resistance.
+- CTR_DRBG has no conditioning: seed must be full entropy, $\ell + L$ bits.
+- Linux: BLAKE2s pool + ChaCha20, fast key erasure, reseed every 60 s.
+- BBS: $S_i = S_{i-1}^2 \bmod N$, $p\equiv q\equiv 3 \pmod 4$, LSB output; provably secure, slow.
+
+</KeyPoints>
+
+<Quiz ids={["rng-19", "rng-34"]} />
+
+## Standardized and historical designs
+
+### ANSI X9.17 / X9.31 (1998)
+
+A block-cipher-based PRNG (3DES with 64-bit blocks, or AES-128). Key $K$ is reserved for the generator only. State $V$ (64/128 bits); $T_i$ = current time (date/time vector, updated each round) – the only fresh "entropy".
+
+$$
+I_i = E_K(T_i), \qquad R_i = E_K(I_i \oplus V_i), \qquad V_{i+1} = E_K(R_i \oplus I_i)
+$$
+
+Output: $R_i$. Variants use a counter instead of $T$ and CBC-like updates.
+
+```mermaid
+flowchart LR
+  T["T_i time"] --> E1["E_K"] --> I["I_i"]
+  I --> X1["XOR"]
+  V["V_i"] --> X1 --> E2["E_K"] --> R["R_i output"]
+  R --> X2["XOR"]
+  I --> X2 --> E3["E_K"] --> Vn["V_i+1"]
+```
+
+**Weaknesses:**
+
+- If $K$ is compromised, there is **no recovery**: $K$ never changes, and the only fresh input $T_i$ has little entropy (the time is guessable). Knowing $K$ and one output $R_i$, the attacker guesses $T_i$, computes $I_i$, recovers $V_i = E_K^{-1}(R_i) \oplus I_i$ and then predicts everything.
+- Only **small entropy is added** per step (partial key/state recovery) → vulnerable to low-entropy / iterative guessing attacks: **more entropy should be added at once**.
+- In practice: implementations with a **hard-coded/known key** (slide: "weak constants", "known state + time → predictable outputs"; failure window 1998–2015 on the short slides).
+
+### DSS / FIPS 186 PRNG
+
+Used to generate DSA private keys and per-message secrets. Parameters: $160 \le b \le 512$, 160-bit prime $q$, 160-bit string $t$; seed $s$ of $b$ bits; optional user input $y_i$ (**not** for per-message secrets).
+
+$$
+z_i = (s_i \oplus y_i) \bmod 2^b, \quad a_i = G(t, z_i) \bmod q \ (\text{output}), \quad s_{i+1} = (s_i + a_i + 1) \bmod 2^b
+$$
+
+$G$ is a one-way function built from **SHA-1** (chaining variables set from $t$) or **DES** (new key per call). For general-purpose use the reduction mod $q$ may be omitted. (The slide writes $s_i \oplus y_i$; the original standard and HAC Alg. 5.11 use addition $s_i + y_i \bmod 2^b$ – either way $y_i$ enters directly.) Because $y_i$ is used **without hashing**, a chosen $y_i$ gives the **input-based attack** from the slides. The final `mod q` reduction of a 160-bit value introduces a small **modular bias** – an example of "$G$ = mod operation" distinguishability.
+
+### Yarrow (1999)
+
+Designed by Kelsey, Schneier and Ferguson; Yarrow-160 uses **SHA-1** pools and a **3DES** key.
+
+- **Generator:** block cipher in CTR mode (3DES, later AES) – maximal period.
+- **Two entropy pools**, maintained as hashing contexts: a **fast pool** (frequent reseeds) and a **slow pool** (rare, conservative reseeds).
+- **Reseed mechanism:** updates the key from the pools.
+- **Reseed control:** an **entropy estimator** + thresholds decide when a pool has enough entropy.
+- **Problem:** the entropy estimator is **fragile** (estimation is unreliable, see [Entropy](#why-entropy-is-hard-to-estimate)) → replaced by Fortuna.
+
+### Fortuna (2003)
+
+Designed by Ferguson and Schneier as Yarrow's successor. Uses a block cipher (**AES / Serpent / Twofish**) and **SHA-256**.
+
+- **32 entropy pools** instead of 2; incoming events are spread across the pools.
+- Pools are used for reseeding with different frequencies **1, 2, 4, 8, …**: pool $P_i$ takes part in reseed number $r$ iff $2^i$ divides $r$ ($P_0$ every reseed, $P_1$ every 2nd, $P_2$ every 4th, …).
+- This **ensures at least one pool accumulates enough entropy** before it is used, no matter how fast or slow entropy arrives and even if an attacker controls or observes some sources – **without any entropy estimator**.
+- Robust against **partial source compromise**; pools prevent reliance on a single source or estimator.
+- CSPRNG core: **AES in CTR mode with the key replaced after every request** (periodic key updates).
+- Slides: "currently one of the best (P)RNG designs".
+
+```mermaid
+flowchart LR
+  S["Entropy sources"] --> P0["Pool 0: every reseed"]
+  S --> P1["Pool 1: every 2nd"]
+  S --> P2["Pool 2: every 4th"]
+  S --> P31["... Pool 31"]
+  P0 --> R["Reseed: SHA-256"]
+  P1 --> R
+  P2 --> R
+  P31 --> R
+  R --> G["AES-CTR generator, rekey after each request"]
+  G --> O["Output"]
+```
+
+<Compare title="Yarrow vs Fortuna" left="Yarrow (1999)" right="Fortuna (2003)" rows={[
+  ["Pools", "2 (fast, slow)", "32, used with frequencies 1, 2, 4, …"],
+  ["Reseed control", "Entropy estimator + thresholds (fragile)", "No estimator – pool schedule guarantees some pool has enough entropy"],
+  ["Primitives", "SHA-1 + 3DES (Yarrow-160)", "SHA-256 + AES/Serpent/Twofish"],
+  ["Generator", "Block cipher in CTR mode", "AES-CTR with key update after each request"],
+  ["Robustness", "Depends on correct estimates", "Robust under partial source compromise"],
+]} />
+
+<Callout type="exam" title="Why 32 pools?">
+
+The iterative guessing attack works when small amounts of entropy are mixed into a compromised state and outputs are observed in between. Fortuna's higher-numbered pools are used ever more rarely, so they collect entropy for a long time; at some point a pool is used that holds **enough entropy at once** to defeat brute force. This removes the need to **estimate** entropy, which was Yarrow's weak point.
+
+</Callout>
+
+### NIST SP 800-90 series
+
+- **SP 800-90A** – DRBG mechanisms: **Hash_DRBG, HMAC_DRBG, CTR_DRBG** (and formerly Dual_EC_DRBG); standardized reseeding, backtracking and prediction resistance.
+- **SP 800-90B** – entropy sources: min-entropy estimation, health tests.
+- **SP 800-90C** – how to build complete RBGs combining 90B sources with 90A DRBGs.
+
+### Dual_EC_DRBG – the backdoored standard
+
+Designed by the NSA, standardized by NIST in **2006** (SP 800-90). Unlike the symmetric DRBGs it uses elliptic-curve operations (P-256), suggesting security based on the hardness of ECDLP. Two fixed public points $P, Q$.
+
+Simplified (Handbook notation, $x(\cdot)$ = x-coordinate):
+
+$$
+s_i = x(s_{i-1} P) \quad \text{(state update)}, \qquad r_i = x(s_i Q) \quad \text{(output)}
+$$
+
+The real generator outputs only the **low 240 bits** (30 of 32 bytes) of $x(s_i Q)$, discarding 16 bits.
+
+**Informal security argument:** from $r_i$ one gets the point $\pm s_i Q$; recovering $s_i$ from it is ECDLP – hard. **Gap:** this assumes $P$ and $Q$ have **no known relation**.
+
+**Backdoor:** whoever chose the points could pick a secret $d$ with $P = dQ$ (Handbook; the slides write it as $Q = d \cdot P$, which is equivalent – with $e = d^{-1} \bmod n$ one has $P = eQ$). Then from one output:
+
+1. guess the 16 truncated bits → $2^{16}$ candidate x-coordinates; compute the point $R = \pm s_i Q$ for each valid one;
+2. compute $dR = \pm s_i (dQ) = \pm s_i P$; since $x(-R) = x(R)$: $s_{i+1} = x(s_i P)$;
+3. predict $r_{i+1} = x(s_{i+1} Q)$ and compare with the next observed output to discard wrong candidates.
+
+Result: the **full internal state is recovered with a ~$2^{16}$ brute force**, all future output is predictable. Periodic entropy injection does not help if two consecutive outputs are produced without new entropy (Handbook Ex. 10.18).
+
+```mermaid
+flowchart LR
+  r["observed output r_i: 240 bits"] -->|"guess 16 bits"| R["point +-s_i Q"]
+  R -->|"multiply by d"| SP["+-s_i P"]
+  SP -->|"x-coordinate"| s["next state s_i+1"]
+  s --> pred["predict r_i+1, check"]
+```
+
+<Timeline items={[
+  { year: "2006", title: "Standardized", text: "NIST SP 800-90 includes Dual_EC_DRBG (NSA design)." },
+  { year: "2007", title: "Shumow & Ferguson", text: "Show that whoever knows $d$ relating $P$ and $Q$ can predict outputs." },
+  { year: "2013", title: "Snowden documents", text: "Leaks describe an NSA program to influence crypto standards; press links it to Dual_EC_DRBG." },
+  { year: "2015", title: "Withdrawn", text: "NIST removes Dual_EC_DRBG from its recommendations (SP 800-90A Rev. 1)." },
+  { year: "2015–16", title: "Juniper NetScreen", text: "Attacker replaced the point $Q$ in Juniper's ScreenOS Dual_EC, enabling VPN traffic decryption (analysed by Checkoway et al.)." },
+]} />
+
+<KeyPoints>
+
+- ANSI X9.17/X9.31: $I = E_K(T)$, $R = E_K(I \oplus V)$, $V' = E_K(R \oplus I)$; compromised/hard-coded $K$ → no recovery; too little entropy per step.
+- FIPS 186 PRNG: input $y_i$ used without hashing → input-based attack; `mod q` → bias.
+- Yarrow: 2 pools + fragile entropy estimator. Fortuna: 32 pools with frequencies $2^i$, no estimator, AES-CTR + SHA-256.
+- NIST SP 800-90A/B/C: DRBGs / entropy sources / constructions.
+- Dual_EC_DRBG: $s' = x(sP)$, $r = x(s'Q)$ truncated by 16 bits; trapdoor $d$ ($P=dQ$ / $Q = dP$) → state with $2^{16}$ work.
+
+</KeyPoints>
+
+<Quiz ids={["rng-18", "rng-20", "rng-48"]} />
+
+## RNG failures in practice
+
+The short lecture opens with a list of real failures – each a reminder that RNG bugs break otherwise perfect cryptography. Dates differ slightly between the two slide decks (noted where relevant).
+
+<Timeline items={[
+  { year: "1994–95", title: "Netscape SSL", text: "Seed = time + PID → session keys brute-forced (found 1995 by Goldberg & Wagner)." },
+  { year: "1998–2015", title: "ANSI X9.31", text: "Known/hard-coded key ('weak constants') + guessable time → predictable outputs." },
+  { year: "2004–17", title: "ROCA", text: "Structured RSA primes from a smartcard library → private keys factored (disclosed 2017)." },
+  { year: "2006–08", title: "Debian OpenSSL", text: "Entropy-adding code removed → only PID ($2^{15}$ values) seeded the PRNG → predictable keys." },
+  { year: "2006–10", title: "Sony PS3", text: "Same ECDSA nonce $k$ for every signature → console signing key recovered (2010)." },
+  { year: "2006–13", title: "Dual_EC_DRBG", text: "Suspected NSA trapdoor → predictable RNG." },
+  { year: "2012–13", title: "Android wallets", text: "Weak Java `SecureRandom` → repeated ECDSA nonces → stolen bitcoins." },
+  { year: "2013", title: "Taiwan citizen cards", text: "Flawed card RNG → RSA moduli sharing primes; 103 factored by GCD." },
+  { year: "2021–26", title: "COLDCARD", text: "Weak RNG fallback → stolen BTC (as listed on the slides)." },
+]} />
+
+The extended slides additionally list **VM boot issues** (identical entropy pools → identical keys) and give single years: Netscape 1995, Sony PS3 2010, Android 2013, ANSI X9.31 1998, Dual_EC 2007.
+
+### Netscape SSL (1995)
+
+<Callout type="history" title="Seed = time and process IDs">
+
+Goldberg and Wagner found that Netscape Navigator derived its SSL keys from
+$\text{seed} = \text{MD5}(g(\mu),\ g(\text{pid} + s + (\text{ppid} \ll 12)))$ – $s, \mu$ = seconds and microseconds of the clock, pid/ppid = process IDs, $g$ a public mixing function. MD5 cannot add entropy: the seed's min-entropy is at most that of $(s, \mu, \text{pid}, \text{ppid})$.
+
+An attacker with an account on the machine reads pid/ppid with `ps`; $s$ is known to within a second from sniffed packet timestamps. Only $\mu$ remains: $10^6 \approx 2^{20}$ values → about **20 bits**. The browser sends a **challenge in clear** that is itself generator output – so each guessed seed can be **verified** by recomputing the challenge. The session key fell in about **25 seconds** on a workstation of the time.
+
+**Lesson:** time, PIDs and similar values are observable/guessable – never use them as primary entropy; key security is bounded by seed entropy regardless of key length.
+
+</Callout>
+
+### Debian OpenSSL (2006–2008)
+
+<Callout type="history" title="Two commented-out lines">
+
+A Debian maintainer removed lines that memory-checking tools (Valgrind/Purify) flagged as using uninitialized memory – `MD_Update(&m, buf, j);` – not realizing they **fed entropy** into OpenSSL's PRNG. Afterwards the PRNG was effectively seeded only by the **process ID**, capped on Linux at $2^{15} = 32\,768$ values → **~15 bits** of entropy. Every key generated on affected systems from **September 2006 to May 2008** (SSL/TLS server keys, SSH host keys) came from a small set: attackers **precomputed all possible keys** and looked up the factorization of a target's RSA modulus. Fix: revoke and regenerate every affected key – a slow process (in 2009 some CAs were still issuing certificates for weak keys).
+
+</Callout>
+
+### Repeated values: VMs and shared primes
+
+- **VM snapshots / cloning:** machines resumed from the same snapshot (or booted from the same image with identical entropy pools) have the **same RNG state** → identical keys and nonces (Ristenpart & Yilek, 2010).
+- **Shared RSA primes:** if two moduli share one prime, $\gcd(N_1, N_2) = p$ factors both instantly (Euclid's algorithm). Independent random primes almost never collide, but flawed generators that repeat values do. **Taiwanese citizen smart cards (2013):** pairwise GCDs on public certificates factored **103 moduli**; the repeated primes had visible patterns (e.g. the first prime after $2^{511} + 2^{510}$ appeared **46 times**), so the RNG output was **not conditioned**; guessing similar patterned primes factored **22 more**. Conditioning (hashing) would not have stopped the GCD attack but would have foiled the pattern attack.
+- **ROCA (2017):** an Infineon smartcard/TPM RSA library generated primes with a **special structure** (to speed up generation); the structure allowed factoring of the public moduli (a Coppersmith-type attack; found at CRoCS, Masaryk University). Not a seeding bug but a **structured / low-entropy key generation** bug.
+
+### Nonce reuse in ECDSA: Sony PS3 and Android wallets
+
+<Formula title="Recovering an ECDSA key from a repeated nonce">
+
+ECDSA signature: $r = x(kG) \bmod n$, $s = k^{-1}(h + x r) \bmod n$, where $x$ is the private key, $h$ the message hash. Two signatures with the **same $k$** have the same $r$:
+
+$$
+s_1 - s_2 = k^{-1}(h_1 - h_2) \Rightarrow k = \frac{h_1 - h_2}{s_1 - s_2} \bmod n, \qquad x = \frac{s_1 k - h_1}{r} \bmod n.
+$$
+
+Two equations, two unknowns ($k$, $x$) → private key recovered.
+
+</Formula>
+
+<Callout type="history" title="Sony PS3 (2010) and Android Bitcoin wallets (2013)">
+
+**Sony PS3:** the code-signing implementation used the **same $k$** for every ECDSA signature → the console's private signing key was computed (fail0verflow, 2010) and anyone could sign software. **Android (2013):** a flaw in Android's Java `SecureRandom` caused Bitcoin wallet apps to **repeat ECDSA nonces**; attackers scanned the blockchain for repeated $r$ values and stole bitcoins. The ECDSA nonce needs unpredictability, **uniqueness** and secrecy – even partial bias can leak the key.
+
+</Callout>
+
+### Summary of failure classes
+
+| Failure | Root cause | Attack class |
+|---|---|---|
+| Netscape, Debian, VM boot | Too little seed entropy | Low entropy → brute force |
+| ANSI X9.31, Dual_EC_DRBG | Known key / trapdoor | State compromise |
+| Sony PS3, Android wallets | Repeated nonce | Uniqueness violated → key recovery |
+| Taiwan cards, ROCA | Repeated / structured primes | Low entropy, distinguishable output |
+| FIPS 186 `mod q` | Bias | Distinguishing |
+
+<KeyPoints>
+
+- Netscape 1995: time + PIDs, ~20 bits; challenge in clear lets attacker verify guesses; 25 s.
+- Debian 2006–08: entropy lines removed, PID only, $2^{15}$ = 32 768 keys, precomputable.
+- VM snapshots/clones: identical state → identical keys/nonces.
+- Shared primes → $\gcd$; Taiwan 2013: 103 + 22 moduli factored; ROCA 2017: structured primes.
+- ECDSA nonce reuse (PS3 2010, Android 2013) → private key from two signatures.
+- Dual_EC_DRBG: trapdoor; Juniper: attacker swapped $Q$.
+
+</KeyPoints>
+
+<Quiz ids={["rng-22", "rng-23", "rng-45"]} />
+
+## Statistical randomness testing
+
+### What a randomness test does
+
+<Definition term="Test of randomness">
+
+A test examines **one specific feature** of the data: it compresses the data into a **test statistic** and compares the observed value with the **distribution expected for a truly random sequence**. Result: the hypothesis of randomness is rejected or not rejected.
+
+</Definition>
+
+Example from the slides – data `101010101…`:
+
+1. **Frequency of ones:** observed 50 % = expected 50 % → OK.
+2. **Frequency of 2-bit blocks:** `01` observed 50 % ≠ expected 25 % → suspicious. *But how far is "too far"?* That is what the statistical distribution answers.
+
+### Hypothesis testing
+
+- **Null hypothesis $H_0$:** the sequence is random (produced by a good generator).
+- **Significance level $\alpha$:** set before the test; typically between **0.0001 and 0.01** (NIST STS default 0.01).
+
+| Real situation | $H_0$ not rejected | $H_0$ rejected |
+|---|---|---|
+| $H_0$ true (good generator) | correct | **Type I error** (prob. $\alpha$) |
+| $H_0$ false (bad generator) | **Type II error** (prob. $\beta$) | correct |
+
+<Definition term="Type I and type II error">
+
+**Type I error** (probability $\alpha$ = significance level): a sequence from a **good** generator is declared non-random. **Type II error** (probability $\beta$): a sequence from a **bad** generator is accepted as random. $\alpha$ and $\beta$ are related to each other and to the **sample size**: lowering $\alpha$ raises $\beta$ for a fixed amount of data; more data lowers both.
+
+</Definition>
+
+<Definition term="Critical value and P-value">
+
+**Critical value** – threshold of the test statistic between the rejection and non-rejection regions (determined by $\alpha$). **P-value** – probability that a perfect RNG would produce a test statistic at least as extreme as the observed one. Two equivalent ways to test: (1) $\alpha$ → critical value, compare the statistic with it; (2) statistic → P-value, compare with $\alpha$. **NIST STS uses P-values: $P \le \alpha$ → reject $H_0$; $P > \alpha$ → do not reject.**
+
+</Definition>
+
+<Callout type="example" title="Chi-square example (slide)">
+
+A $\chi^2$ test with 4 degrees of freedom gives statistic $\chi^2 = 12.34$. Critical values for df = 4: 9.49 ($\alpha = 0.05$), 11.14 (0.025), 13.28 (0.01), 14.86 (0.005), 18.47 (0.001). Since $11.14 < 12.34 < 13.28$, the P-value lies between 0.01 and 0.025: **reject** $H_0$ at $\alpha = 0.05$ or $0.025$, **do not reject** at $\alpha = 0.01$.
+
+</Callout>
+
+<Callout type="exam" title="Expected false alarms">
+
+With $\alpha = 0.01$, a **perfect** generator fails about 1 % of tests. Running 300 independent tests you should **expect ≈ 3 failures** – a few failures are normal; their absence, or a large excess, is what is suspicious. Interpreting results correctly is "very tricky".
+
+</Callout>
+
+### Test suites
+
+Complex testing uses **batteries** of tests: **NIST STS**, **Diehard**, **TestU01**. Testing a **cipher design** needs GBs of data; testing a **crypto device** on the fly (health tests) must be **fast**.
+
+**NIST Statistical Test Suite – 15 tests**, which (following the slides' grouping) look at:
+
+- statistics of **bits** – e.g. number of 1s (frequency), longest run of 1s (runs, cumulative sums, random excursions also work on bits);
+- statistics of **$m$-bit blocks** – e.g. frequency of $m$-bit blocks (block frequency, serial, approximate entropy, template matching);
+- **complex statistics** of $M$-bit parts – e.g. linear complexity, binary matrix rank (also spectral/DFT and Maurer's universal test).
+
+The full list of the 15 tests: frequency, block frequency, runs, longest run, cumulative sums, random excursion, random excursion variant, non-overlapping template, overlapping template, serial, approximate entropy, universal, linear complexity, binary matrix rank, spectral.
+
+Performance on 20 MB (slides): the original implementation needs **≈ 23 minutes** (1404 s; dominated by linear complexity 1187 s and non-overlapping template 140 s); the CRoCS optimized version needs **46 s** – about **30× speed-up** overall (non-overlapping template 407×, linear complexity 65×; spectral test unchanged).
+
+### Limits of testing
+
+<Callout type="danger" title="Statistical randomness ≠ cryptographic security">
+
+- There are infinitely many possible statistical defects; **no finite set of tests is complete** – a new testable anomaly can always be found.
+- Tests see only output: `AES_K(counter)` with a **known** or 16-bit key, an LCG, Mersenne Twister or Dual_EC_DRBG output all **pass** NIST STS / Diehard / TestU01.
+- Passing tests proves neither **unpredictability** nor **sufficient entropy**. A failing test, on the other hand, is strong evidence of a defect.
+
+</Callout>
+
+<Compare title="Statistical testing vs cryptographic assessment" left="Statistical tests" right="Cryptographic security" rows={[
+  ["Question asked", "Does the output look uniform/independent in the tested features?", "Can a bounded adversary predict/distinguish output?"],
+  ["Adversary", "Fixed, generic statistics", "Adaptive, knows the design, may see state"],
+  ["Pass means", "No detected anomaly", "Requires analysis of design, seed entropy, state protection"],
+  ["Useful for", "Detecting broken sources/implementations, health tests", "Choosing/approving generators"],
+]} />
+
+<KeyPoints>
+
+- A test compares an observed statistic with its distribution under $H_0$ = randomness.
+- Type I: good generator rejected (prob. $\alpha$); type II: bad generator accepted ($\beta$); trade-off depends on sample size.
+- NIST STS: 15 tests, P-values, reject if $P \le \alpha$; also Diehard, TestU01.
+- No test set is complete; passing tests ≠ unpredictability or sufficient entropy.
+
+</KeyPoints>
+
+<Quiz ids={["rng-24", "rng-25", "rng-26", "rng-27"]} />
+
+## Design rules summary
+
+The slides close with two summaries.
+
+**RNG design**
+
+- Different designs serve different purposes: TRNGs provide real entropy but are slower; CSPRNGs expand it into fast secure output; simple PRNGs are fast but predictable; RNGs may be general-purpose (Yarrow) or application-specific (FIPS 186).
+- **Entropy is the foundation.** Large state ≠ high entropy; a poorly seeded CSPRNG is still predictable. Without a TRNG the system is deterministic → predictable after compromise.
+- **TRNG output needs post-processing** (hash / conditioner), but conditioning improves the distribution and **does not create entropy**.
+- **Standard architecture:** TRNG → entropy pool → CSPRNG.
+- Few experts should design PRNGs; everyone else should **select** a vetted design. Many modified (possibly insecure) PRNG variants exist in applications.
+
+**RNG security**
+
+- Assume the attacker **observes outputs** – don't use generators that leak their state through outputs.
+- **Never use ordinary PRNGs for cryptography** (LCG, LFSR, MT19937, `rand()`): state reconstruction / prediction.
+- **Protect seed and state**, assume compromise can happen: update the state one-way and **reseed periodically**.
+- **Statistical randomness ≠ cryptographic security.**
+
+<Callout type="tip" title="Practical choice">
+
+Application code: use the OS CSPRNG – `getrandom()` / `/dev/urandom` on Linux, `BCryptGenRandom` on Windows, or the language wrapper over it (e.g. Python `secrets`, Java `SecureRandom` on a correctly seeded platform). Never `rand()`, `random`, `Math.random()`. For per-message nonces where uniqueness matters, prefer counters or deterministic constructions when available.
+
+</Callout>
+
+<KeyPoints>
+
+- Entropy first, then a vetted CSPRNG; mix hardware RNGs, don't trust them blindly.
+- Expect state compromise: one-way updates + periodic reseeding.
+- Test suites detect gross defects only.
+
+</KeyPoints>
+
+<Quiz ids={["rng-43", "rng-31"]} />
+
+## Exam cheat sheet
+
+**Terminology.** TRNG = RBG (physical, slow, biased). PRNG = PRBG = DRBG (deterministic, expands seed, **no own entropy**). CSPRNG = output indistinguishable from random for bounded adversary without seed/state, even given other outputs.
+
+**Three requirements.** Unpredictability (keys, $k$, CBC IV, challenges) · Uniqueness (GCM IV – primary; ECDSA $k$; counter OK) · Secrecy (keys, $k$; not IVs/salts/challenges). Public ≠ predictable allowed (CBC IV CPA: $P_1 = g \oplus IV^* \oplus IV'$).
+
+**Entropy formulas.**
+
+| | Formula | Examples |
+|---|---|---|
+| Shannon | $H = -\sum p\log_2 p$ | coin $p=0.1$: 0.47; $p = 0.6$: 0.971; fair: 1 |
+| Min-entropy | $H_\infty = -\log_2 p_{\max}$ | $p = 0.6$: 0.737; Ex. 10.3: 1 bit vs 257 Shannon |
+| Uniform $k$ bits | $H = H_\infty = k$ | |
+| Password | $L \log_2 N$ | 8 of 62: 47.6; 12 of 26: 56.4 |
+| Independent | $H(X,Y) = H(X) + H(Y)$ | only if independent! |
+| Brute force | $2^h$ worst, $2^{h-1}$ average | $2^{40}$ @ $10^9$/s ≈ 18 min |
+| Birthday | $P \approx q^2/2^{n+1}$, likely at $q \approx 2^{n/2}$ | GCM 96-bit, $2^{32}$ msgs: $2^{-33}$ |
+| Pool sizing | min-entropy ≥ $2\ell$ for $\ell$-bit output | 256-bit seed, 0.737/sample → 695 samples |
+
+$H_\infty \le H$; deterministic $f$: $H_\infty(f(X)) \le H_\infty(X)$ (no conditioning creates entropy). Key security ≤ seed entropy.
+
+**Entropy quality:** unpredictability, uniformity (bias), independence (correlation); secondary: reliability, speed. Estimation: depends on block size, limited samples, unknown correlations → **overestimated**.
+
+**Sources:** high – CPU jitter, HW RNG; medium – keyboard/mouse, disk, network interrupts; low – audio. RDSEED (seeding) vs RDRAND (DRBG output); mix, don't trust alone. SP 800-90B: min-entropy estimate, start-up + continuous tests.
+
+**Conditioning:** von Neumann `01→0`, `10→1`, drop `00`/`11` (needs independent bits; yield $p(1-p)$ per input bit; $p=0.5$: 1/4). Hash (MD5/SHA/SHA-3), AES-CTR, XOR. Slide example 3.61 → XOR 3.79 → hash 4.99 bits/5-bit block, output shorter.
+
+**Pool mixing:** Pool = rnd ✗, Pool = H(rnd) ✗ (no accumulation), Pool ⊕ rnd ✗ (A⊕A cancels), **Pool = H(Pool ‖ rnd)** ✓. Linux: `/dev/random`, `/dev/urandom`, `getrandom()`; ≈4096-bit pool; slides SHA-256+ChaCha20, book BLAKE2s+ChaCha20; blocks only until 256-bit init (book). Windows: `CryptGenRandom` (legacy), `RtlGenRandom`, `BCryptGenRandom` (CNG).
+
+**PRNG model:** $S_0 = I(\text{seed})$, $S_{i+1} = U(S_i)$, $O_i = G(S_i)$; finite → periodic; bad: seed collisions, short cycles, fixed points. Small state 16 bits → $2^{16}$ = 65 536 tries. Weak: LCG 2–3 outputs ($a = \Delta_2 \Delta_1^{-1} \bmod m$), LFSR $2n$ bits (Berlekamp–Massey), MT19937 624 outputs.
+
+**Design rules:** entropy ≥ 128 bits; irreversible $G$ (future keys safe from outputs); irreversible $U$ (past keys safe = backtracking resistance); reseed (recovery / prediction resistance). Attacks: direct, input-based (FIPS 186 $y_i$; fix: hash inputs), state compromise (ANSI with known $K$); iterative guessing → pool + reseed with large entropy chunks.
+
+| Property | Protects | How |
+|---|---|---|
+| Backtracking resistance (≈ "forward security") | past outputs | one-way update, rekey, fast key erasure |
+| Prediction resistance | future outputs | reseed with fresh entropy before generating |
+| Recovery from compromise | outputs after next reseed | periodic reseed (Linux 60 s; Hash_DRBG interval ≤ $2^{48}$) |
+
+**Constructions.** Hash_DRBG: Attempt 1 $H(V), V{+}1$ (no backtracking) → Attempt 2 $V \leftarrow V + H(\texttt{03}\|V)$ (future still predictable) → Attempt 3 reseed counter. HMAC_DRBG: $K, V$, Update after each request. CTR_DRBG: AES-CTR, new $K,V$ after each request, no conditioning → seed = full entropy $\ell + L$ bits. ChaCha20 (Linux): fast key erasure, BLAKE2s pool, 60 s reseed. Extras: personalization string, nonce, additional input. AES-CTR distinguishable after $2^{64}$ blocks (no repeats).
+RSA PRNG: $S_i = S_{i-1}^e \bmod N$, LSB. BBS: $S_i = S_{i-1}^2 \bmod N$, $p \equiv q \equiv 3 \pmod 4$, LSB, provably secure (factoring/QR), slow.
+
+**Standards/history.** ANSI X9.17/X9.31 (1998, 3DES/AES): $I = E_K(T)$, $R = E_K(I\oplus V)$, $V' = E_K(R \oplus I)$; known $K$ → no recovery. FIPS 186: $z = s \oplus y$ (orig. $+$), $a = G(t,z) \bmod q$, $s' = s + a + 1$; G from SHA-1/DES. Yarrow (1999): 2 pools (fast/slow), entropy estimator (fragile), SHA-1 + 3DES. Fortuna (2003): 32 pools, pool $i$ used every $2^i$-th reseed, no estimator, AES-CTR + SHA-256. SP 800-90A (DRBGs) / 90B (sources) / 90C (constructions). Dual_EC_DRBG: $s' = x(sP)$, $r = x(s'Q)$ minus 16 bits; trapdoor $P = dQ$ (slides $Q = dP$) → state from 1 output with $2^{16}$ work; 2006 std, 2007 Shumow–Ferguson, 2013 Snowden, 2015 withdrawn; Juniper swapped $Q$.
+
+**Failures.** Netscape 1995 (time + PID, ~20 bits, 25 s; challenge in clear verifies guesses) · ANSI X9.31 (known key + time) · VM clones (same state) · Debian 2006–08 (PID only, $2^{15}$, ~15 bits) · Sony PS3 2010 (same ECDSA $k$) · Dual_EC (trapdoor) · Android 2013 (`SecureRandom`, repeated $k$, BTC) · Taiwan cards 2013 (shared primes, gcd, 103 + 22) · ROCA 2017 (structured primes) · COLDCARD (weak RNG fallback). ECDSA same $k$: $k = (h_1-h_2)/(s_1-s_2)$, $x = (sk - h)/r \bmod n$.
+
+**Testing.** $H_0$ = random. Type I = good rejected ($\alpha$, 0.0001–0.01); type II = bad accepted ($\beta$); trade-off, sample size. P-value ≤ α → reject. Expected false rejections = $\alpha \times$ #tests. NIST STS 15 tests (bits / $m$-bit blocks / complex: linear complexity, rank, spectral); Diehard; TestU01. 20 MB: 23 min → 46 s (30×). **No test set is complete; passing ≠ secure.**

@@ -1,0 +1,1307 @@
+Public-key cryptography seems to solve key distribution: publish your public key, keep the private key, and anyone can encrypt to you or check your signatures. One problem is left. **How does Bob know that a public key really belongs to Alice?** If an attacker can swap in their own key, all the mathematics in the world will not help. Encryption then goes to the attacker, and the attacker's signatures verify. This chapter is about the machinery that makes the binding between *identity* and *public key* trustworthy at scale:
+
+- **certificates**, the signed data structures that carry this binding;
+- **certification authorities (CAs)** and **public-key infrastructure (PKI)**, the organisations, rules and protocols that issue, check, revoke and log certificates;
+- **TLS**, the protocol where all of this is used billions of times a day;
+- the book's other two case studies of real systems: **Wi-Fi (WPA2/WPA3)** and **Bluetooth pairing**.
+
+The course literature is the Handbook chapters *Public-Key Certificates and Infrastructure* and *Cryptographic Systems in Practice*, plus the certificate slides in the protocols lecture. Throughout, the focus is on *why* each mechanism exists and *how it fails*. That is also what the exam asks.
+
+## Why certificates
+
+### The MITM problem for public keys
+
+Recall unauthenticated Diffie–Hellman. Alice sends $g^a$ and Bob sends $g^b$. A **man-in-the-middle (MITM)** attacker (the book says *middleperson*) Mallory sits on the path. She swaps both values for her own $g^{m}$. She then shares one key with Alice and another with Bob, and relays (and reads) all traffic. The same attack works on any public-key scheme where keys arrive over an untrusted channel. Mallory just gives Alice her own public key and claims it is Bob's.
+
+<DiffieHellmanToy />
+
+The core issue is that **a public key is just a number**. Nothing in it says who owns it. We need *authenticity* of public keys, not secrecy: public keys need no confidentiality, but they must not be substituted.
+
+<Definition term="Public-key authenticity">
+
+The assurance that a given public key really belongs to the claimed entity, i.e. only that entity knows the matching private key. Without it, public-key encryption and signatures are open to substitution (MITM) attacks.
+
+</Definition>
+
+### Ways to distribute public keys
+
+The protocols lecture lists four approaches, from weakest to most scalable:
+
+1. **Public announcement.** Users broadcast their keys, e.g. append a PGP key to emails or post it to a mailing list. *Weakness: forgery.* Anyone can announce a key in someone else's name and impersonate them until the forgery is found.
+2. **Publicly available directory.** A trusted directory holds `{name, public key}` entries. Users register securely and can replace their key, and the directory is published periodically. It is better, but the directory (or the channel to it) can still be tampered with.
+3. **Public-key authority.** Users ask an online authority for a key in real time. The authority signs its answers, and users must know the authority's public key. *Weakness:* the authority must be **online for every lookup**, which makes it a bottleneck and a single point of failure.
+4. **Public-key certificates.** A trusted **certification authority** signs a statement binding identity and key *once*. Anyone who knows the CA's public key can then verify that statement *offline*, without contacting the CA. This is the scalable solution.
+
+<Compare title="Public-key authority vs certificates" left="Public-key authority" right="Certificates" rows={[
+  ["When the trusted party is involved", "Online, at **every** key lookup", "Offline, **once** at issuance"],
+  ["Availability needs", "Authority must always be reachable", "Verifier needs only the CA public key"],
+  ["Scalability", "Bottleneck, single point of failure", "Scales to billions of verifications"],
+  ["Weak spot", "Authority availability and compromise", "Revocation (the statement stays valid until expiry)"],
+]} />
+
+### Certificates and certification authorities
+
+<Definition term="Public-key certificate">
+
+A data structure, digitally signed by a third party called a **certification authority (CA)**. It binds a **subject identity** (subjectName) to a **public key**. It also carries a **validity period** and other attributes: issuer name, signature algorithm, serial number, extensions. The CA's signature covers all these fields.
+
+</Definition>
+
+The slide picture is simple. Alice gives her public key $PU_a$ to the CA. The CA returns $C_A = \text{Sig}_{CA}(\text{Time}_1 \,\|\, ID_A \,\|\, PU_a)$. Alice can now hand $C_A$ to Bob directly. Bob verifies it with the CA's public key, so no real-time contact with the CA is needed.
+
+**How a relying party uses a certificate.** A party that already holds an *authentic* copy of the CA's public key verifies the CA signature on the certificate. If the signature is valid and the party trusts the CA to be honest and competent, it concludes that the public key belongs to the named subject. This is **transitive trust**: trust in *one* CA key gives trust in an unlimited number of other keys. That is the scalability gain, and also the risk.
+
+**CA responsibilities.** Before issuing, the CA must check:
+
+- **(a) identity / authorisation:** the requester really corresponds to the identifier, or is authorised to request a certificate for it;
+- **(b) proof of possession:** the public key belongs to the requester. Typically the CA asks for a computation that needs the private key, e.g. a signed certificate request.
+
+After issuing, it must also
+
+- **(c) provide status information** (revocation) for the whole validity period.
+
+<Callout type="exam" title="Why proof of possession?">
+
+Without it, Mallory could get a certificate binding *her* name to *Alice's* public key. Then Alice's signatures could be passed off as Mallory's. The CA checks proof of possession, usually through a **self-signed certificate signing request (CSR)**: the request is signed with the private key matching the public key it contains.
+
+</Callout>
+
+<Definition term="Distinguished name (DN)">
+
+A subject (or issuer) name that uniquely identifies one entity *within the namespace of a given CA*. The pair (issuerName, subjectName) should identify a unique entity. A DN is a sequence of hierarchical (type, value) attributes, e.g. country, organisation, organisational unit, common name.
+
+</Definition>
+
+**CA certificates, cross-certificates, intermediate CAs.** A CA usually issues certificates to **end entities**, which are not allowed to issue certificates. A CA can also certify *another CA's* key. Such a **CA certificate**, when the subject is a different CA, is also called a **cross-certificate** in the book's terminology. A CA whose key is not configured as a trust anchor but reached via such a certificate is an **intermediate** (or **subordinate**) CA.
+
+<Definition term="Trust anchor">
+
+A CA public key that a relying party trusts *a priori*, configured into the software (browser, OS root store, app). Trust anchors are the starting points of all certificate chains. A CA whose key is a trust anchor is often called a **root CA**. The book prefers "trust anchor CA" because "root" depends on context.
+
+</Definition>
+
+<Definition term="Self-signed certificate">
+
+A certificate whose signature was made with the private key matching the public key *inside the same certificate*. Trust anchors are usually distributed in this form because the structure conveniently carries the name, algorithm ID and parameters. **Anyone can make a self-signed certificate.** Checking its signature proves nothing about identity. Trust comes only from the certificate being **embedded in trusted software or stored locally in an authenticated way**.
+
+</Definition>
+
+<Callout type="warning" title="Self-signed certificates!!!">
+
+The slides stress this. A self-signed certificate offered by a remote server during a connection gives **no** authentication. Clicking through a browser warning about a self-signed certificate means accepting a key that any MITM could have generated.
+
+</Callout>
+
+<KeyPoints>
+
+- Public keys need **authenticity**, not secrecy. Unauthenticated keys enable MITM substitution.
+- A certificate is a CA's **signature binding subject name ↔ public key** (+ validity, attributes).
+- Certificates allow **offline** verification. A public-key authority must be **online** for each lookup.
+- CA duties: verify identity/authorisation, verify **proof of possession**, provide **revocation status**.
+- Trust anchors are trusted because of *how they were installed*, not because their self-signature verifies.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-01", "pki-tls-02", "pki-tls-23"]} />
+
+## X.509 certificate structure
+
+### Versions and basic fields
+
+The standard for certificates is **ITU-T Recommendation X.509**, first published in **1988**. Developers soon found the original format too rigid, so **extension fields** were added in 1994, giving **X.509v3**. The IETF profile used on the Internet is **PKIX**, specified in **RFC 5280**.
+
+```mermaid
+flowchart TB
+  subgraph CERT["Certificate"]
+    direction TB
+    subgraph TBS["tbsCertificate (signed part)"]
+      direction TB
+      V["version (1, 2 or 3)"]
+      SN["serialNumber"]
+      SA1["signature algorithm ID"]
+      IN["issuerName"]
+      VAL["validity: notBefore, notAfter"]
+      SUB["subjectName"]
+      PK["subjectPublicKeyInfo: algID, key"]
+      UID["issuer/subject unique ID (v2)"]
+      EXT["extensions (v3)"]
+    end
+    SA2["signatureAlgorithm (same as inside)"]
+    SIG["signatureValue (CA signature)"]
+  end
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | 1, 2 or 3. Extensions imply v3. |
+| `serialNumber` | Unique among certificates issued **by this CA**. CRLs and OCSP use it. |
+| `signature` (algID + params) | Algorithm the CA used to sign. It appears **twice**: inside tbsCertificate (so it is signed) and outside next to the signature value. |
+| `issuerName` | DN of the signing CA. |
+| `validity` | `notBefore`, `notAfter`. |
+| `subjectName` | DN of the subscriber: a server, an organisation (code signing), a person (email, e-signatures). |
+| `subjectPublicKeyInfo` | Algorithm ID (+ parameters) and the public key value. **Binding this to the subject is the whole point.** |
+| issuer/subject unique ID | Added in v2 (slide figure). Allow reuse of names. Rarely used. |
+| `extensions` | v3 only. See below. |
+
+**tbsCertificate** ("to be signed") holds everything except the CA signature. The outer copy of the signature algorithm lets the verifier know how to check the signature *before* parsing the inner data.
+
+<Definition term="ASN.1 / DER">
+
+**ASN.1** (Abstract Syntax Notation One) is a notation for defining data structures independently of language and platform. Values are serialised in type–length–value form. **DER** (Distinguished Encoding Rules) is a restricted subset of BER that gives a **unique, bit-for-bit reproducible encoding**. Signatures and hashes need this: two parties must hash *exactly* the same bytes.
+
+</Definition>
+
+### Extensions and criticality
+
+Each extension is a (type, value) pair with a **critical flag**.
+
+<Definition term="Critical vs non-critical extension">
+
+If software meets an extension it **does not recognise**:
+- **non-critical**: it may ignore it;
+- **critical**: it **must reject the whole certificate**.
+
+The critical flag protects the CA against software that would otherwise ignore a constraint the CA relies on.
+
+</Definition>
+
+The slides add that, ideally, an extension is processed according to the issuer's semantic intent, but the actual definitions of critical-flag use are "very vague".
+
+| Extension | Purpose |
+|---|---|
+| **subjectAltName (SAN)** | Alternative names: DNS names, IP addresses, emails, URIs. Augments or replaces subjectName (must be critical if subjectName is empty). TLS server names live here. |
+| **basicConstraints** | `(cA, [pathLenConstraint])`. `cA` says whether the subject is a CA. If false, the key may **not** sign further certificates in a chain. `pathLenConstraint` = max number of **intermediate** CA certificates that may follow. **0** means the next certificate must be the end-entity one. |
+| **nameConstraints** | In CA certificates: `permittedSubtrees` / `excludedSubtrees` restrict names in later certificates. E.g. permitted `acm.com` allows `www.acm.com`. |
+| **keyUsage** | Allowed uses: encryption, signature verification, certificate signing, key agreement. Best practice: restrict an RSA key to *either* encryption *or* signatures. Refined by **extendedKeyUsage** (e.g. server auth, **OCSPSigning**). |
+| **authorityKeyID (caKeyID)** | Identifies which CA key signed this certificate (a CA may have several over time). Helps chain building. |
+| **subjectKeyID** | Identifier of the key in this certificate. Important in intermediate CA certificates for path construction. |
+| **certificatePolicies, policyMappings, policyConstraints** | Policy machinery (see below). |
+| **cRLDistributionPoints** | Where to fetch the (partial) CRL that would list this certificate. |
+| **authorityInfoAccess (AIA)** | Services of the issuer, e.g. the **OCSP responder URL**. |
+
+<Callout type="exam" title="Typical question: what does basicConstraints do?">
+
+It marks whether the subject may act as a CA (`cA` boolean) and limits how many intermediate CAs may follow (`pathLenConstraint`). Without it, *any* end-entity certificate holder could sign certificates for arbitrary names. Real validation bugs that ignored basicConstraints allowed exactly this.
+
+</Callout>
+
+### Name forms
+
+Names are hierarchical: email addresses, IP addresses, DNS names, URIs, and X.500-style DNs such as `C=CZ, O=Masaryk University, CN=...`. In **TLS** the browser checks that the domain in the URL matches a name in the certificate. Today that name is in the **SAN** extension.
+
+### Certificate classes: DV, OV, EV
+
+<Compare title="DV vs OV vs EV" left="DV (domain validated)" right="OV / EV (organisation / extended validation)" rows={[
+  ["What is verified", "Requester **controls the domain** (resource only the domain owner should control)", "**Real-world identity** of a person/organisation via human checks: documents, call-backs, registries. EV has the strictest rules."],
+  ["Automation", "Fully automatable (ACME / Let's Encrypt), free", "Manual, costly"],
+  ["Assurance", "Only: you talk to whoever controls this domain", "Higher identity assurance"],
+  ["Problem", "Says nothing about honesty of the site (phishing sites get DV certs too)", "Browsers never found a reliable UI to show users the EV difference. Usefulness doubted."],
+]} />
+
+<KeyPoints>
+
+- X.509 (ITU-T, 1988). v3 (1994) added **extensions**. The Internet profile is **PKIX / RFC 5280**.
+- tbsCertificate = all signed fields. The signature algorithm appears inside and outside.
+- **Unknown critical extension ⇒ reject.** Unknown non-critical ⇒ may ignore.
+- Key extensions: SAN, basicConstraints (cA, pathLen), nameConstraints, keyUsage/EKU, key IDs, CRL DP, AIA (OCSP URL).
+- DER gives unique encodings, needed for signatures.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-03", "pki-tls-04", "pki-tls-38"]} />
+
+## Chains and path validation
+
+### Certificate chains
+
+Suppose the verifier trusts CA₁ (a trust anchor with key $v_1$), but the server's certificate was issued by CA₂. If CA₁ has issued a certificate for CA₂'s key $v_2$, the verifier:
+
+1. uses $v_1$ to verify the certificate for $v_2$, so $v_2$ is now trusted;
+2. uses $v_2$ to verify the target certificate.
+
+```mermaid
+flowchart LR
+  TA["Trust anchor CA1, key v1 (self-signed, preinstalled)"] -- "signs" --> I["Cert: subject CA2, key v2, issuer CA1"]
+  I -- "signs" --> EE["Cert: subject www.example.com, key v3, issuer CA2"]
+```
+
+<Definition term="Certification path (certificate chain)">
+
+An ordered sequence of $n \ge 2$ certificates $C_1, \dots, C_n$. $C_1$ can be verified with a trust anchor, $C_n$ holds the target public key, and for each $i$ the **subjectName of $C_i$ matches the issuerName of $C_{i+1}$** (**name chaining**). The trust anchor itself is not counted as part of the chain.
+
+</Definition>
+
+Name chaining needs explicit matching rules. Different CAs may encode the "same" name differently, so a bit-for-bit comparison can fail.
+
+**Transitive trust degrades.** If CA₁ certifies CA₂, which certifies CA₃, does CA₁ really vouch for CA₃? (Would you trust movie tips from a friend of a friend of a friend?) `pathLenConstraint` limits this.
+
+### Path validation checks
+
+For each certificate in the path, a validator (the **PKIX path validation algorithm**, RFC 5280 §6) checks roughly:
+
+1. **Signature** verifies under the previous certificate's public key (the first one under the trust anchor).
+2. **Validity period**: the current time is between notBefore and notAfter.
+3. **Revocation status** (CRL / OCSP). The CRLs themselves must be validated too.
+4. **Name chaining**: issuer of $C_{i+1}$ = subject of $C_i$.
+5. **basicConstraints**: every non-final certificate has `cA = true`. **pathLenConstraint** is respected.
+6. **keyUsage**: CA certificates are allowed to sign certificates, and the end key is allowed for the intended use.
+7. **nameConstraints**: names in later certificates are within permitted and outside excluded subtrees.
+8. **Policies**, when the application requires them or a policy extension is critical.
+9. **Unknown critical extensions** ⇒ reject.
+
+Plus the **application-level check**. For TLS, the server's hostname must match the certificate (SAN).
+
+In the lab below you can break individual certificates in a three-certificate path and see which check rejects it.
+
+<CertPathLab />
+
+<Callout type="history" title="Validation code is hard to get right">
+
+The book cites research on certificate validation in **non-browser software** ("the most dangerous code in the world"). It also cites **frankencerts**, randomly recombined certificates used to test validators. Both found many libraries and applications that skipped checks: no hostname verification, ignoring basicConstraints, and so on. Name constraints and policy constraints in particular "contribute to a large number of implementation errors". A broken validator silently accepts forged certificates, which is worse than a false alarm.
+
+</Callout>
+
+### Policies: CP and CPS
+
+Certificates have legal and business consequences. **Certificate policies** both restrict use technically and help CAs limit liability.
+
+<Compare title="Certificate Policy vs Certification Practice Statement" left="Certificate Policy (CP)" right="Certification Practice Statement (CPS)" rows={[
+  ["What it is", "A named set of rules for the applicability of a certificate to a community / class of applications", "A detailed description of **how** a CA operates: issuance, renewal, revocation, security controls"],
+  ["Identified by", "An **OID** in the certificatePolicies extension", "A document, can be referenced by URI in a policy qualifier"],
+  ["Focus", "**Requirements** (what). Allows interoperability: different CAs can meet the same CP", "**Implementation** (how this CA meets the CP)"],
+  ["Used by", "Automated path validation", "Humans/auditors judging CA trustworthiness"],
+]} />
+
+- **certificatePolicies**: the policy OIDs under which the certificate was issued. If marked critical, the certificate is valid only if the whole path is consistent with at least one listed policy. The OID `2.5.29.32.0` = **anyPolicy** means "no constraint".
+- **policyMappings** (in cross-certificates): declares the issuer-domain policy equivalent to a subject-domain policy.
+- **policyConstraints**: `requireExplicitPolicy` (later certificates must carry an acceptable policy) and `inhibitPolicyMapping` (disables mappings further down).
+
+An **OID** (object identifier) is a dot-separated path in a global tree. OIDs also identify algorithms and extension types.
+
+<KeyPoints>
+
+- Chain = certificates from just below the trust anchor down to the target. Each issuer = previous subject (**name chaining**).
+- Validate per certificate: signature, validity, revocation, name chaining, cA/pathLen, keyUsage, name constraints, policies, critical extensions. Then the **hostname** for TLS.
+- CP = *what* rules (OID). CPS = *how* the CA implements them.
+- Complex extensions mean buggy validators. Validation failures in software are a classic real-world break.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-24", "pki-tls-28"]} />
+
+## Trust models
+
+The **trust model** is defined by which keys are trust anchors and how CAs cross-certify each other.
+
+### Hierarchical (single root)
+
+One root CA (self-signed trust anchor) issues certificates to intermediate CAs, which issue end-entity certificates. This is a good fit when there is one natural authority: a company, a government, a national eID scheme. Every relying party holds just the one root key.
+
+### Many-root browser model
+
+Browsers (or the OS **root store**) ship with **hundreds** of trust anchors. Each may root its own hierarchy, and *each* can issue certificates for *any* domain.
+
+```mermaid
+flowchart TB
+  subgraph A["(a) Single-root hierarchy"]
+    R["Root CA"] --> I1["Intermediate CA"]
+    R --> I2["Intermediate CA"]
+    I1 --> E1["End entity"]
+    I1 --> E2["End entity"]
+    I2 --> E3["End entity"]
+  end
+  subgraph B["(b) Many-root browser model"]
+    T1["Root CA 1"] --> S1["TLS server"]
+    T2["Root CA 2"] --> S2["TLS server"]
+    T3["Root CA ... n"] --> S3["TLS server"]
+  end
+```
+
+<Callout type="danger" title="Weakest-link security">
+
+In the browser model, a certificate from **any** trusted CA (or any of their intermediates) is accepted for **any** domain. Security is therefore that of the **weakest** CA among hundreds, most of which users have never heard of. The anchor set does not reflect users' actual trust. It exists for usability and interoperability: any HTTPS site just works.
+
+</Callout>
+
+### Cross-certification and bridge CAs
+
+**Cross-certification**: two CAs from different domains certify each other's keys, so users of either domain can validate the other's certificates. With $n$ domains, full pairwise cross-certification needs on the order of $n^2$ cross-certificates. A **bridge CA** (a hub, not a root) cross-certifies with each domain's CA, which needs only $n$ pairs. Bridge CAs are not in the book's main text (it points to further reading for "PKI trust models beyond" the two shown). This description is the standard one.
+
+### Web of trust (PGP)
+
+The protocols lecture contrasts this with **PGP's web of trust**. There are no CAs: users sign each other's keys. If Bob knows B and D, who know A and C, who know Alice, then Bob can accept Alice's key through this chain of personal endorsements. It "more closely reflects real-life trust schemes". The slides cite Milgram's small-world experiments: most people are linked through fewer than ten people.
+
+<Compare title="Hierarchical PKI vs web of trust" left="Hierarchical (CA) PKI" right="Web of trust (PGP)" rows={[
+  ["Who certifies", "Dedicated CAs with policies and audits", "Any user signs keys of people they know"],
+  ["Trust decision", "Fixed by trust anchors in software", "Each user decides whom to trust as introducer"],
+  ["Scalability / usability", "Good. Automatic for end users", "Poor for strangers. Needs user effort"],
+  ["Accountability", "CA liable/auditable, central revocation", "Informal, revocation hard to propagate"],
+  ["Single point of failure", "Root/CA compromise", "None central, but weak links in personal chains"],
+]} />
+
+### Who chooses trust anchors?
+
+- **Custom apps / devices** (banking app, router): a small built-in set.
+- **Enterprises**: IT staff preconfigure a small vetted set, e.g. the company CA.
+- **Consumer browsers**: hundreds of anchors, chosen by vendors' root programmes. Users *can* prune them but rarely do.
+
+What an application finally accepts depends on: its trust anchors, the constraints it passes to path validation (policies, names, key usage), and the correctness of the validation library.
+
+<KeyPoints>
+
+- Hierarchical: one root, simple, fits a single authority.
+- Browser model: hundreds of roots, **any CA can sign for any domain**, so security = weakest CA.
+- Cross-certificates link domains. A bridge CA reduces $n^2$ links to $n$.
+- PGP web of trust: user-to-user endorsements, no CA, poor scalability.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-22", "pki-tls-45"]} />
+
+## Revocation
+
+### Why revocation, and reliance policy
+
+Certificates have a fixed lifetime (`notBefore`–`notAfter`). Sometimes they must be invalidated earlier: the **private key is compromised** (or suspected), the employee left, the name changed, the CA was compromised. **Revocation** is the CA's declaration that a not-yet-expired certificate is no longer valid.
+
+The slides distinguish two **reliance policies**:
+
+- **Conservative:** the key/certificate is *invalid* unless we are explicitly and reliably told it is valid. This needs fresh confirmation from a trusted party and is useful in disputes.
+- **Liberal:** the key/certificate is *valid* unless we are explicitly and reliably told otherwise. Missing information means accept.
+
+Browsers in practice are liberal, and often **"fail open"**: if status information cannot be fetched, they connect anyway. Users would otherwise switch browsers, and most failures are benign. An attacker who blocks the status check therefore defeats revocation.
+
+### Approach 1: Certificate Revocation Lists (CRLs)
+
+<Definition term="Certificate Revocation List (CRL)">
+
+A **signed, timestamped list of serial numbers** of revoked certificates, issued periodically by the CA (or a delegate). Each entry has a serial number, revocation date and, optionally, a **reason code**. It is a kind of "anti-certificate" or blacklist, like old credit-card blacklists.
+
+</Definition>
+
+RFC 5280 profile, roughly:
+
+```
+CRL      = (tbsCRL, signatureAlg, signatureValue)
+tbsCRL   = (issuerName, thisUpdate, nextUpdate, revokedCertList, crlExtns)
+crlExtns = (authorityKeyID, crlNumber)        -- crlNumber increases monotonically
+revokedCertList = 0..n × (serialNumber, revocationDate, reasonCode)
+```
+
+Properties:
+
+- It is signed, so it can be distributed over **untrusted** repositories and channels.
+- New CRLs are issued at regular intervals (hourly, daily, weekly, by CA policy) and earlier if needed.
+- An entry may be dropped once it has appeared on at least one CRL dated after the certificate's expiry.
+- It works offline. That suited the late-1980s X.509 world without permanent connectivity.
+- **CRL distribution points** split the CRL into smaller partitions. **Delta CRLs** contain only changes since the last full CRL. The slides also mention **segmentation by urgency** of revocation.
+
+Problems (slides):
+
+- **Freshness**: CRLs are not issued often enough to stop an active attacker. A certificate revoked just after the last CRL stays "valid" until the next one.
+- **Size and cost**: they list everything, mostly certificates the client does not care about.
+- **DoS**: an attacker can **block CRL delivery** to prevent revocation from taking effect.
+- **Peak load**: when a CRL expires, all relying parties fetch the new one at once. Slide example: 10 M clients downloading a 1 MB CRL issued once a minute is about **150 GB/s**.
+
+<Formula title="CRL distribution load (slide example)">
+
+$$
+\text{bandwidth} = \frac{\text{clients} \times \text{CRL size}}{\text{interval}} = \frac{10^7 \times 10^6\ \text{B}}{60\ \text{s}} \approx 1.7 \times 10^{11}\ \text{B/s} \approx 167\ \text{GB/s}
+$$
+
+The slides round this to "~150 GB/s" (the order of magnitude is what matters).
+
+</Formula>
+
+### Approach 2: OCSP
+
+<Definition term="OCSP (Online Certificate Status Protocol)">
+
+The relying party asks an **OCSP responder** about one specific certificate and receives a **signed, real-time status**. The request contains the certificate's **serial number**, the **hash of the issuer name** and the **hash of the issuer public key**. The response contains `producedAt`, a validity window (`thisUpdate`, `nextUpdate`) and a status of **good / revoked / unknown**. OCSP was specified in 1999, revised in 2013 (RFC 6960).
+
+</Definition>
+
+- The responder URL is in the certificate's **authorityInfoAccess** extension.
+- Responses are signed by the issuing CA, by a **delegated responder** (whose certificate has `OCSPSigning` in extendedKeyUsage), or by a party the client trusts.
+- "**Not revoked" does not have to mean "good"** (slides). For example, the responder may only be querying a CRL.
+- **Unknown** means the responder has no information. Per the slides, this could be anything from "certificate never issued" to "issued but I can't find a CRL for it".
+
+Pros: fresher than CRLs, and no huge downloads. Cons:
+
+- **Latency**: an extra connection per TLS handshake.
+- **Load** on the responder.
+- **Privacy**: the responder learns which sites the user visits.
+- **Availability**: if the responder is down, clients fail open (or fail closed and break the web).
+
+### OCSP stapling
+
+The **TLS server** itself periodically fetches a signed OCSP response for its own certificate. It **staples** the response to its certificate in the TLS handshake.
+
+```mermaid
+sequenceDiagram
+  participant C as Browser
+  participant S as TLS server
+  participant R as OCSP responder (CA)
+  S->>R: status request for own certificate (periodically)
+  R->>S: signed OCSP response, valid for a short window
+  C->>S: ClientHello with status_request
+  S->>C: Certificate chain + stapled OCSP response
+  Note over C: verify CA signature on OCSP response and its validity window
+```
+
+Advantages:
+
+- No extra round trip for the client.
+- Less load on the responder (one query per server, not per visitor).
+- **No privacy leak** to the CA.
+- Tolerates short responder outages.
+
+Cost: the response is somewhat **less fresh**, since it is reused until its `nextUpdate`.
+
+<Callout type="exam" title="Can a server with a revoked certificate staple a fake 'good' response?">
+
+**No.** The stapled response is **signed by the CA or its designated OCSP responder**, not by the server. The server cannot forge that signature. It can only replay an *older* genuine "good" response, and only until its validity window expires. (It could also send no staple at all. Whether the client then fails open is the client's policy.)
+
+</Callout>
+
+### Approach 3: Short-lived certificates
+
+Make certificates valid for a short time (days). Instead of revoking, the CA simply **does not reissue** them. No status infrastructure is needed. The cost is frequent re-issuance and redistribution, which is only practical with automation such as ACME. CA/Browser Forum rules: short-lived subscriber certificates at most **10 days** if issued between 15 Mar 2024 and 14 Mar 2026, and **7 days** if issued after that.
+
+<Compare title="Revocation approaches (book Exercise 12.2)" left="CRL / OCSP" right="OCSP stapling / short-lived certs" rows={[
+  ["Freshness", "CRL: up to one issuing interval stale. OCSP: real time", "Stapling: up to the response validity window. Short-lived: up to the remaining lifetime"],
+  ["Client cost", "CRL: large downloads. OCSP: extra round trip per connection", "None extra (data comes in the handshake, or no check at all)"],
+  ["CA/responder load", "CRL: peak loads. OCSP: one query per client visit", "Stapling: one query per server. Short-lived: frequent issuance"],
+  ["Privacy", "OCSP leaks browsing to the CA", "No leak"],
+  ["Attacker blocking", "Blocking the CRL/OCSP fetch + fail-open defeats revocation", "Stapling: attacker can omit the staple (unless required). Short-lived: nothing to block"],
+]} />
+
+### Revoking trust anchors and intermediates
+
+- Revoking an **intermediate CA** certificate invalidates every certificate below it.
+- A **trust anchor** cannot be revoked by a CRL signed by itself in any meaningful way. It must be **removed from every root store / application**, via software updates or automatic root-store updates.
+- This is the main reason for **intermediate CAs**. The root private key is kept **offline** and used rarely, only to sign intermediates. The intermediates do the daily issuance. If an intermediate is compromised, it can be revoked by the root.
+
+<Callout type="note" title="Updating a CA's own key (CMP)">
+
+Updating a CA key needs advance planning. RFC 4210 has the CA issue three certificates: **oldWithNew** (old public key signed with the new private key), **newWithOld** (new public key signed with the old private key) and **newWithNew** (the new self-signed anchor). Relying parties holding the old anchor can then move smoothly to the new key.
+
+</Callout>
+
+<KeyPoints>
+
+- CRL: signed periodic blacklist of serial numbers. Offline-friendly, but stale, large, peak loads, blockable.
+- OCSP: signed per-certificate real-time status (good/revoked/unknown). Latency, load, **privacy leak**, fail-open.
+- **Stapling**: the server attaches a CA-signed OCSP response, so no latency, no privacy leak, and the server cannot forge it.
+- **Short-lived certs**: no revocation, just don't renew.
+- Root keys offline + intermediates, because trust anchors are very hard to revoke.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-05", "pki-tls-06", "pki-tls-25", "pki-tls-26"]} />
+
+## PKI in practice
+
+<Definition term="Public-key infrastructure (PKI)">
+
+The set of protocols, procedures, policies and technology that support the issuance, distribution, use, validation and revocation of public-key certificates. **PKIX** is the IETF suite for the Internet PKI based on X.509. It originally targeted TLS, secure email (S/MIME) and IPsec.
+
+</Definition>
+
+### Entities
+
+```mermaid
+flowchart LR
+  SUB["Subject / subscriber"] -- "cert requests, updates, revocation requests" --> RA["RA (optional)"]
+  RA --> CA1["CA"]
+  CA1 -- "publish certificates and CRLs" --> REP["Repository"]
+  RP["Relying parties"] -- "retrieve certificates and CRLs" --> REP
+  CA1 <-->|cross-certificates| CA2["Other CA"]
+```
+
+- **Subject (subscriber)**: owner of the key pair named in the certificate.
+- **CA**: signs certificates and CRLs.
+- **RA (Registration Authority)**: to which a CA may delegate registration tasks, e.g. identity checks.
+- **Repository**: directory serving certificates and CRLs.
+- **Relying party (RP)**: application that uses certificates.
+
+**Four categories of PKI protocols/processes** (book Table 12.1):
+
+1. **Certificate management**: initial request, update, revocation request, cross-certification.
+2. **Software initialisation**: pre-registration, install libraries, install own certificate, configure trust anchors.
+3. **Operational**: retrieve certificates/CRLs, validate certificates and paths.
+4. **Private key management**: generate, store, use, back up / recover decryption keys, delete old signing keys, archive old decryption keys.
+
+The book mentions a fifth category: monitoring the certificate inventory of an enterprise (expiries, outdated algorithms).
+
+The **local environment** of subjects matters too. It must protect private keys (possibly in tokens or HSMs) *and* the **integrity of trust anchors and configuration**. An attacker who adds a trust anchor to your machine wins without breaking any cryptography.
+
+### Escrow, backup, archive
+
+<Compare title="Key escrow vs key backup vs key archive" left="Key escrow" right="Key backup / archive" rows={[
+  ["What", "Private key stored at a **third party**, accessible **without the subject's knowledge**", "Backup: copy for the **subject** if the key is lost. Archive: kept after the key leaves active use"],
+  ["Purpose", "Law enforcement / surveillance access (e.g. 1993 US Clipper chip)", "Recover encrypted company data, read old encrypted email after an employee leaves"],
+  ["Controversy", "Highly controversial. Adds security and privacy risk", "Accepted for **decryption** keys"],
+]} />
+
+<Callout type="exam" title="Which keys may be backed up?">
+
+**Back up decryption keys only.** Losing a decryption key means losing data, so backup is justified. **Signature and authentication private keys should not be backed up.** They can be replaced without any data loss, and extra copies only add risk (and weaken non-repudiation). Archiving *public* keys for later signature verification carries no risk.
+
+</Callout>
+
+### Certificate management protocols
+
+- **CMP** (RFC 4210): a heavyweight family. Initialisation (trust anchor, parameters delivered out-of-band), **enrolment** (the CA assigns a DN and shares a secret code out-of-band, and the request is authenticated with a **MAC** under that code), key recovery for decryption keys, **proof of possession**, CA key update.
+- **SCEP** (Cisco): a lighter alternative, originally RSA-only, revised from 2015 (RFC 8894 in 2020). **EST** (RFC 7030) is its Cisco-promoted successor.
+- **ACME** (RFC 8555): fully automated issuance of **domain-validated** certificates. It is the basis of **Let's Encrypt**.
+
+### ACME and domain validation
+
+1. **Account**: the client generates an *account* key pair and registers the public key. All later messages are **signed with the account key**. This key is distinct from the key that goes into the certificate.
+2. **Order**: the client lists the domain names.
+3. **Challenges**: for each domain the CA issues a challenge with a random **token**. Two methods:
+   - **HTTP challenge**: serve, at `http://<domain>/.well-known/acme-challenge/<token>`, the content `token || "." || SHA-256(account public key)` (formatted).
+   - **DNS challenge**: publish the value in a DNS **TXT record** at `_acme-challenge.<domain>`.
+   - (RFC 8737 adds a third method, TLS-ALPN.)
+4. The CA checks the resource and sets the status to *valid*.
+5. **Finalise**: the client submits a **PKCS#10 CSR**, signed with the *certificate* private key (proof of possession), wrapped in a message signed with the *account* key.
+6. The CA issues the certificate. The client downloads it.
+
+```mermaid
+sequenceDiagram
+  participant C as ACME client (subject)
+  participant S as ACME server (CA)
+  C->>S: new account (account public key)
+  C->>S: new order for example.com (signed by account key)
+  S->>C: challenge token per domain
+  Note over C: put token and account-key hash at well-known URL or DNS TXT
+  C->>S: ready for validation
+  S->>S: fetch URL or TXT record and compare
+  C->>S: poll until status valid
+  C->>S: finalize with PKCS10 CSR (proof of possession)
+  S->>C: certificate URL
+```
+
+- **Renewal** = a new order.
+- **Revocation**: a request signed by the account key, by another account that proves control of the names, or by anyone who proves knowledge of the certificate's private key.
+- **No pre-shared secret** is needed. Control of the domain replaces the out-of-band secret used in CMP.
+
+### CA/Browser Forum
+
+This industry consortium of CAs and browser vendors sets the **Baseline Requirements** (for DV and OV) and the EV guidelines. Examples from the book: TLS server certificates valid at most **398 days**, root certificates 8–25 years, short-lived certificates at most 10 days (2024–26), then 7 days.
+
+### Why PKI is hard (book)
+
+1. **One infrastructure for very diverse applications** gives complex, configurable components and a large attack surface.
+2. **Interoperability pressure** means legacy support, more options and **downgrade attacks** ("changing a bicycle tire while riding").
+3. **Many stakeholders** with conflicting goals, and nobody in control.
+4. **Security testing is never complete**, unlike functional testing.
+5. **Revocation is inherently hard.** CAP theorem: a partitionable distributed system must choose between consistency and availability, so browsers fail open.
+
+<KeyPoints>
+
+- Entities: subject, CA, RA, repository, relying party.
+- Back up **decryption** keys, never signing/authentication keys. Escrow = third-party access without the subject's knowledge.
+- CMP (heavy, out-of-band secret + MAC), SCEP/EST, **ACME** (automatic DV via HTTP/DNS challenge, CSR = proof of possession).
+- DV proves domain control only. OV/EV prove real-world identity by manual checks.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-16", "pki-tls-15", "pki-tls-34"]} />
+
+## CA compromises
+
+The browser model makes every CA a potential single point of failure. The book lists the threats: a CA may be **compromised** by insiders or outsiders, **coerced** by a government, itself **malicious**, or simply **incompetent**. Any of the hundreds of trusted anchors (or their intermediates) can issue a certificate for *your* domain **without your knowledge**. A network attacker who redirects the victim's traffic then mounts a perfect MITM. The browser shows a valid certificate.
+
+<Callout type="history" title="DigiNotar (2011)">
+
+DigiNotar was a major Dutch CA issuing TLS certificates, qualified e-signature certificates and Dutch government certificates. On **29 July 2011** a compromise of its CA servers was discovered. Numerous **rogue certificates** had been issued, including a wildcard certificate for **`*.google.com`**. It was used for **MITM surveillance of Iranian users'** TLS sessions. The attackers had also modified audit logs, so the full extent **could not be determined**. Revoking the known rogue certificates was therefore insufficient, and trust in DigiNotar as a whole evaporated. Browsers and OSs **removed it as a trust anchor**. DigiNotar filed for bankruptcy on **20 September 2011**.
+
+</Callout>
+
+<Timeline items={[
+  { year: "1995", title: "SSL 2.0 in Netscape", text: "Browser trust model with built-in CA roots enables e-commerce." },
+  { year: "2011", title: "DigiNotar compromise", text: "Rogue `*.google.com` certificate used to MITM Iranian users. CA removed from root stores, then bankrupt." },
+  { year: "2013", title: "Certificate Transparency RFC 6962", text: "Google-led public append-only logs of all issued certificates." },
+  { year: "2015", title: "HTTP Public Key Pinning (RFC 7469)", text: "Sites pin expected keys. Later **abandoned**." },
+  { year: "2018", title: "Symantec distrust", text: "Industry-wide removal of trust in Symantec CA root keys." },
+  { year: "2021", title: "CT v2 (RFC 9162)", text: "Updates and obsoletes RFC 6962." },
+]} />
+
+Lessons:
+
+- Revocation cannot handle CA compromise when you **do not know which certificates are rogue**. The only fix is removing the anchor, which breaks all of that CA's legitimate customers.
+- Users cannot see which intermediate CA vouched for a session. The chain disappears when the session ends.
+- This motivated mechanisms that **make issuance visible**: Certificate Transparency.
+
+<KeyPoints>
+
+- In the browser model, any trusted CA can issue for any domain, so one bad CA breaks everyone.
+- DigiNotar: rogue `*.google.com` certificate used for MITM. Unknown extent, so the root was removed.
+- Fixes tried: pinning (abandoned), **Certificate Transparency** (successful).
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-21", "pki-tls-35"]} />
+
+## Certificate Transparency
+
+### Idea
+
+<Definition term="Certificate Transparency (CT)">
+
+A system in which **log operators** maintain **public, append-only, cryptographically verifiable logs** of all issued certificates. Browsers refuse certificates that are not logged. Domain owners and others **monitor** the logs to **detect rogue certificates** issued for their names. CT does not *prevent* mis-issuance. It makes it **visible and attributable** (it "leaves evidence pointing to guilty parties").
+
+</Definition>
+
+The log is:
+
+1. **publicly visible**: anyone can monitor it;
+2. **cryptographically verifiable** against manipulation;
+3. **append-only**: modifying or deleting old entries is detectable.
+
+Anyone may run a log. A misbehaving log can be detected and abandoned. On finding a rogue certificate, the domain owner asks the CA to revoke it, or browser vendors sanction the CA.
+
+### Merkle hash trees
+
+Leaves are $h(\text{cert}_i)$ with $h$ = SHA-256. Each parent is the hash of the concatenation of its children. The root $H_0$ commits to every certificate: change one bit anywhere and the root changes (collision resistance).
+
+```mermaid
+flowchart BT
+  L1["h(cert1)"] --> A["H2.1"]
+  L2["h(cert2)"] --> A
+  L3["h(cert3) target"] --> B["H2.2"]
+  L4["h(cert4) sibling"] --> B
+  L5["h(cert5)"] --> C["H2.3"]
+  L6["h(cert6)"] --> C
+  L7["h(cert7)"] --> D["H2.4"]
+  L8["h(cert8)"] --> D
+  A --> E["H1.1"]
+  B --> E
+  C --> F["H1.2"]
+  D --> F
+  E --> R["H0 root"]
+  F --> R
+```
+
+<Formula title="Merkle proof of inclusion (audit path)">
+
+To prove $\text{cert}_3$ is in the tree with authentic root $H_0$, the log sends the **off-path (sibling) values** $h(\text{cert}_4),\ H_{2.1},\ H_{1.2}$. The verifier computes
+
+$$
+H_{2.2} = h\big(h(\text{cert}_3) \,\|\, h(\text{cert}_4)\big),\quad
+H_{1.1} = h\big(H_{2.1} \,\|\, H_{2.2}\big),\quad
+H_0' = h\big(H_{1.1} \,\|\, H_{1.2}\big)
+$$
+
+and accepts iff $H_0' = H_0$. The proof size is **$\lceil \log_2 n \rceil$ hashes** for $n$ certificates (32 bytes each for SHA-256).
+
+</Formula>
+
+**Consistency (append-only) proof.** When new certificates are added, the old tree becomes the left subtree of the new root. Anyone can check that the new root is computable from the **old root** plus the new right subtree. So no old entry was changed or removed.
+
+### SCTs, MMD and tree heads
+
+- The log periodically publishes a **Signed Tree Head (STH)**: the root hash, a timestamp and administrative fields, signed by the log.
+- Recomputing the tree for every submission is impractical. On submission the log immediately returns a **Signed Certificate Timestamp (SCT)**: a **signed promise** to include the certificate within the **Maximum Merge Delay (MMD)**, e.g. 24 h.
+- An SCT is **not a proof** of inclusion. It is a promise, checked later by monitors. Broken promises are handled by business processes, e.g. distrusting the log.
+
+**Delivering SCTs to browsers** (three ways):
+
+1. **Embedded in the certificate** (SCT extension). The SCT must exist before the CA signs, which is a chicken-and-egg problem. It is solved with **precertificates**.
+2. **In a stapled OCSP response** (requires CA + server support for stapling).
+3. **In a TLS extension** `signed_certificate_timestamp`. The site gets the SCT itself, and the CA need not support CT.
+
+<Definition term="Precertificate (poisoned certificate)">
+
+A certificate identical to the final one but **without the SCT**. It carries a special **poison extension marked critical** that no software recognises. By the critical-extension rule, any validator rejects it, so it can never be used as a real certificate. The CA submits it to the log, gets the SCT, then issues the final certificate with the SCT embedded. Signing a precertificate is a binding commitment by the CA to issue the final certificate.
+
+</Definition>
+
+The browser verifies the CA signature and the **log's signature on the SCT** (identifying the log by `logID`). Browser policy typically requires SCTs from **$n \ge 2$ independent logs** (more for long-lived certificates). Browsers may also ask for inclusion proofs asynchronously.
+
+```mermaid
+sequenceDiagram
+  participant CA as CA
+  participant L as CT log
+  participant S as Web server
+  participant B as Browser
+  participant M as Monitor (domain owner)
+  CA->>L: precertificate with critical poison extension
+  L->>CA: SCT (signed promise to log within MMD)
+  CA->>S: final certificate with embedded SCT
+  B->>S: TLS handshake
+  S->>B: certificate with SCT
+  Note over B: verify CA signature and log signature on SCT
+  M->>L: watch new entries, request inclusion and consistency proofs
+  Note over M: rogue certificate for my domain found, so ask CA to revoke
+```
+
+<KeyPoints>
+
+- CT = public, append-only, verifiable logs, so rogue certificates are **detectable** (not prevented).
+- Merkle tree: root commits to all entries. Inclusion proof = $\log_2 n$ sibling hashes. Consistency proof = append-only.
+- SCT = log's signed promise to include within MMD. STH = signed root.
+- Precertificate with a **critical poison extension** solves the embedded-SCT chicken-and-egg problem.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-07", "pki-tls-08", "pki-tls-09", "pki-tls-27"]} />
+
+## TLS overview
+
+### What TLS provides
+
+**TLS (Transport Layer Security)** creates a secure channel (a "pipe") between client and server over TCP. It provides **confidentiality, integrity (data authentication) and authenticated key establishment**. TLS cannot prevent tampering with data in transit, but it **detects** it. **HTTPS** = HTTP over TLS. HTTP itself has no security. (DTLS is the UDP counterpart.)
+
+TLS has two parts:
+
+1. **Handshake**: negotiates version and algorithms, authenticates the server (optionally the client), establishes a shared secret and derives working keys.
+2. **Record layer (data protection)**: protects application data with the negotiated AEAD and working keys.
+
+<Timeline items={[
+  { year: "1995", title: "SSL 2.0", text: "In Netscape browser. Designed by Taher ElGamal. (SSL 1.0 never released.)" },
+  { year: "1996", title: "SSL 3.0", text: "Designed by Paul Kocher." },
+  { year: "1999", title: "TLS 1.0", text: "IETF successor of SSL." },
+  { year: "2006", title: "TLS 1.1", text: "Minor revision." },
+  { year: "2008", title: "TLS 1.2", text: "Still allowed today together with 1.3." },
+  { year: "2018", title: "TLS 1.3 (RFC 8446)", text: "Major redesign. TLS 1.0/1.1 later deprecated (RFC 8996)." },
+]} />
+
+### A simplified handshake
+
+The book builds up from this toy protocol (book Fig. 14.1):
+
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant B as Server B
+  A->>B: PKa (fresh ECDH share)
+  B->>A: PKb (fresh ECDH share)
+  Note over A,B: both compute DHkey and k = KDF(DHkey, context)
+  B->>A: mB = MAC_k(PKb, PKa)
+  A->>B: mA = MAC_k(PKa, PKb)
+```
+
+The MACs give **key confirmation** and show both parties saw the **same transcript**. Missing for real use:
+
+- version and algorithm **negotiation**;
+- **authentication** (certificates + signatures). Without it, this is still open to MITM;
+- **nonces** for replay protection, freshness and unique KDF contexts.
+
+<KeyPoints>
+
+- TLS = handshake (authenticated key establishment + negotiation) + record layer (AEAD-protected data).
+- HTTPS = HTTP over TLS. The browser checks the server certificate's domain against the URL.
+- Key confirmation via MACs over the transcript. Authentication via certificate + signature.
+
+</KeyPoints>
+
+## TLS 1.3 handshake
+
+### Message flow
+
+TLS 1.3 needs **one round trip (1-RTT)** before the client can send application data. Everything after ServerHello is **encrypted**.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: ClientHello (nonce, key_share, algorithms)
+  S->>C: ServerHello (nonce, key_share), plaintext
+  Note over C,S: handshake traffic keys derived, all below encrypted
+  S->>C: EncryptedExtensions
+  S-->>C: CertificateRequest (optional)
+  S->>C: Certificate
+  S->>C: CertificateVerify (signature over transcript)
+  S->>C: Finished (HMAC over transcript)
+  C-->>S: Certificate, CertificateVerify (if requested)
+  C->>S: Finished (HMAC over transcript)
+  C->>S: Application data (AEAD)
+  S->>C: Application data (AEAD)
+```
+
+The book names the parts as follows.
+
+- **Flight 1** (client): supported versions, supported algorithms, **client nonce**, **DH key share** (or PSK label).
+- **Flight 2** (server): **server nonce**, server DH key share (or selected PSK) *in clear*, then encrypted: options chosen, **server certificate** (chain), **server signature** (*CertificateVerify*), **server-finished MAC**.
+- **Flight 3** (client): optional client certificate + signature, **client-finished MAC**.
+- Connection ends with **close_notify** messages.
+
+What each piece does:
+
+- **Server signature (CertificateVerify)**: signature over the **transcript hash** of all handshake messages so far, with the key from the certificate. It **authenticates the DH shares** and protects handshake integrity, which stops MITM substitution of shares.
+- **Finished MACs**: HMAC over the transcript with a key derived from the handshake traffic secret. They give **key confirmation** and **handshake integrity** (anti-downgrade of negotiated options).
+- **Client authentication** is optional and rare. Users usually authenticate at the application layer (passwords, 2FA).
+- The client may send a list of CA DNs it trusts so the server can choose a suitable chain.
+
+The stepper below walks through the flow, marking which messages are plaintext and when each key set appears.
+
+<Tls13Stepper />
+
+**Guessing key shares.** The client sends a key share in flight 1 by guessing a group the server supports, e.g. X25519 or P-256. If the server supports none of the groups for which the client sent a key share (but shares a group from the client's supported list), it replies with **HelloRetryRequest**, and the client resends a share for another group. If no common group exists, the handshake fails.
+
+### Three key-establishment modes
+
+<Compare title="TLS 1.3 key establishment options" left="(EC)DHE" right="PSK-only / PSK + (EC)DHE" rows={[
+  ["Secret source", "Fresh ephemeral DH (elliptic curve or mod p)", "PSK from earlier session (resumption) or external. Optionally combined with fresh DH"],
+  ["Server authentication", "Certificate + signature (CertificateVerify)", "PSK-only: certificate and signature omitted, Finished MAC authenticates"],
+  ["Forward secrecy", "**Yes**", "PSK-only: **no**. PSK + DHE: **yes**"],
+  ["0-RTT early data", "No", "Possible (with PSK), but **replayable**"],
+  ["Why use it", "Default full handshake", "Fast resumption. PSK + DHE also hedges against a future quantum break of DH, and supports enterprise enrolment with factory PSKs"],
+]} />
+
+<Definition term="0-RTT (early data)">
+
+With a PSK, the client can send application data encrypted under keys from the PSK (`client_early_traffic_secret`) **in its very first flight**, before any server reply. The costs: **no forward secrecy** for that data, and **replay**. An attacker can resend the first flight and the server may process the early data twice. Clients should not send state-changing requests as early data. Servers need anti-replay mechanisms.
+
+</Definition>
+
+### Algorithm negotiation
+
+ClientHello carries four separately negotiated lists (in preference order):
+
+1. **Cipher suites** = an **(AEAD, hash)** pair, e.g. `TLS_AES_256_GCM_SHA384` (AES-256-GCM + SHA-384) or `TLS_CHACHA20_POLY1305_SHA256`. The hash is used inside **HKDF** and for the transcript.
+2. **Supported groups** for key exchange (named elliptic curves / finite-field groups).
+3. **Signature algorithms** for handshake signatures: **ECDSA, EdDSA, RSA-PSS** (optionally a separate list for signatures on certificates).
+4. **PSK labels** + PSK modes (PSK-only, or PSK with (EC)DHE).
+
+If no PSK is used, **DH + certificate-based authentication are always used**.
+
+### Key schedule
+
+```mermaid
+flowchart TB
+  PSK["PSK or zeros"] --> ES["Early Secret"]
+  ES --> CET["client early traffic secret (0-RTT)"]
+  ES --> HS["Handshake Secret"]
+  DH["(EC)DHE output or zeros"] --> HS
+  HS --> CHT["client handshake traffic secret"]
+  HS --> SHT["server handshake traffic secret"]
+  HS --> MS["Master Secret"]
+  MS --> CAT["client application traffic secret 0"]
+  MS --> SAT["server application traffic secret 0"]
+  MS --> RMS["resumption master secret, gives future PSK"]
+```
+
+- Extraction (PRF) uses **HKDF-Extract**. Derivation (KDF) uses **HKDF-Expand** with a **context string** = a label plus a transcript hash. Example: `KDF(EarlySecret, ("c e traffic", ClientHello))`.
+- Each of the six secrets yields a **write-key** and **write-IV** for the AEAD. "Client"/"server" in the name means *who sends*.
+- **Per-record AEAD nonce** = write-IV combined with a **64-bit sequence number**, which starts at 0 and increments per record. Nonces therefore never repeat under one key.
+- **One key, one purpose.** The key derivation map shows no working key can be derived from another, so a failure stays isolated.
+- **KeyUpdate**: post-handshake, `application_traffic_secret_{i+1}` is derived from `_i` via HKDF-Expand, and old keys are deleted. This limits the data under one key.
+- **Resumption**: a **NewSessionTicket** message carries a PSK label. The PSK is derived from the resumption master secret.
+
+<Callout type="exam" title="Role of the client and server nonces (randoms)">
+
+The nonces are inside the context strings. Each handshake therefore produces **new traffic keys and new Finished values**, even if the same PSK is reused (or, against the standard, a DH share is reused). A **replayed** recorded handshake fails, because the real server answers with a *fresh* nonce, so the keys and Finished MACs differ. **Nonces do not give forward secrecy.** In PSK-only mode, anyone who learns the PSK can recompute all keys, since the nonces are public.
+
+</Callout>
+
+<KeyPoints>
+
+- 1-RTT handshake. Everything after ServerHello encrypted. Server authenticates with **certificate + CertificateVerify** (signature over the transcript). **Finished** = HMAC over the transcript.
+- Modes: (EC)DHE (FS), PSK-only (no FS, 0-RTT possible), PSK + (EC)DHE (FS).
+- 0-RTT early data: fast, but **replayable** and without FS.
+- Cipher suite = (AEAD, hash). Groups and signature algorithms are negotiated separately. HKDF key schedule. Nonce = IV ⊕ 64-bit sequence number.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-11", "pki-tls-12", "pki-tls-13", "pki-tls-14"]} />
+
+## TLS 1.2 vs TLS 1.3
+
+### TLS 1.2 handshake
+
+The book only lists the differences. For orientation, here is the standard TLS 1.2 full handshake with ECDHE (RFC 5246, common knowledge, not in the book). It needs **two round trips**, and nothing in the handshake is encrypted until ChangeCipherSpec.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: ClientHello (client random, cipher suites)
+  S->>C: ServerHello (server random, chosen suite)
+  S->>C: Certificate
+  S->>C: ServerKeyExchange (ECDHE params signed by server)
+  S->>C: ServerHelloDone
+  C->>S: ClientKeyExchange (client ECDHE share)
+  C->>S: ChangeCipherSpec
+  C->>S: Finished (encrypted)
+  S->>C: ChangeCipherSpec
+  S->>C: Finished (encrypted)
+  C->>S: Application data
+```
+
+With **static RSA key transport** (allowed in TLS 1.2), there is no ServerKeyExchange. The client picks a random **pre-master secret**, encrypts it under the server's RSA public key from the certificate, and sends it in ClientKeyExchange. Both sides derive the master secret from the pre-master secret and the two randoms. Whoever later obtains the server's RSA private key can decrypt **every recorded past session**: **no forward secrecy**.
+
+A TLS 1.2 cipher suite name bundles everything, e.g. `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`: key exchange (ECDHE) + authentication (RSA signature) + bulk cipher/mode (AES-128-GCM) + hash for the PRF. TLS 1.3 **decouples** these choices.
+
+### What TLS 1.3 changed (book §14.2.5)
+
+1. **Decoupled negotiation**: (AEAD, hash), key exchange group, and signature algorithms are negotiated separately.
+2. **Symmetric algorithms**: removed RC4, 3DES, MD5, SHA-1 (and all non-AEAD modes, e.g. CBC MAC-then-encrypt). **Only AEAD**: AES-GCM, AES-CCM, ChaCha20-Poly1305. New HKDF-based key derivation.
+3. **Key establishment**: **only ephemeral (EC)DH** (or PSK). **Static RSA key transport and static DH removed**, so forward secrecy is the default.
+4. **Signatures**: RSA-PSS, ECDSA, **EdDSA** (new). **Removed: DSA and RSA PKCS#1 v1.5** (padding issues) for handshake signatures.
+5. **Handshake encryption** after ServerHello hides certificates and options (privacy).
+6. **0-RTT resumption**: new. No FS for early data, replay must be mitigated.
+7. **Simpler PSK design**.
+
+<Compare title="TLS 1.2 vs TLS 1.3" left="TLS 1.2 (2008)" right="TLS 1.3 (2018)" rows={[
+  ["Round trips (full handshake)", "2-RTT", "1-RTT (0-RTT with PSK)"],
+  ["Key exchange", "Static RSA, static DH, DHE, ECDHE", "Only (EC)DHE and/or PSK"],
+  ["Forward secrecy", "Optional (only with DHE/ECDHE suites)", "Always, except PSK-only and 0-RTT data"],
+  ["Record protection", "CBC MAC-then-encrypt, RC4, AEAD", "**AEAD only** (AES-GCM, AES-CCM, ChaCha20-Poly1305)"],
+  ["Hashes", "MD5/SHA-1 still possible in places", "SHA-256/384 via HKDF"],
+  ["Signatures", "RSA PKCS#1 v1.5, DSA, ECDSA", "RSA-PSS, ECDSA, EdDSA"],
+  ["Handshake privacy", "Certificate sent in clear", "Everything after ServerHello encrypted"],
+  ["Cipher suite", "Bundles key exchange, auth, cipher, MAC/PRF", "Only (AEAD, hash). Rest negotiated separately"],
+]} />
+
+<KeyPoints>
+
+- TLS 1.2: 2-RTT, monolithic cipher suites, allows RSA key transport (no FS) and CBC MtE (padding oracles).
+- TLS 1.3: 1-RTT, AEAD only, ephemeral DH only, PSS/ECDSA/EdDSA, encrypted handshake, 0-RTT option.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-10", "pki-tls-20", "pki-tls-39"]} />
+
+## Forward secrecy
+
+<Definition term="Forward secrecy (perfect forward secrecy)">
+
+A key-establishment protocol has forward secrecy if **compromise of long-term keys** (e.g. the server's private signature or decryption key, or a long-term PSK) **does not reveal session keys of past sessions**. It requires that session keys come from **ephemeral** secrets that are deleted after use.
+
+</Definition>
+
+Why the modes differ:
+
+- **Ephemeral (EC)DHE**: the session key depends on fresh exponents $a, b$, deleted after the handshake. The long-term key only *signs* the shares. Stealing it later lets you impersonate the server in *future* sessions but does not reveal the past $g^{ab}$. **FS: yes.**
+- **RSA key transport** (TLS 1.2): the pre-master secret is encrypted under the long-term RSA key. Record traffic now, steal the key later, decrypt everything. **FS: no.** This is why TLS 1.3 removed it.
+- **PSK-only**: keys derive from the PSK (and public nonces). Whoever later obtains the PSK can derive all of them. **FS: no.**
+- **0-RTT early data**: encrypted under PSK-derived keys only. **FS: no.**
+
+<Callout type="example" title="Record now, decrypt later">
+
+An adversary stores encrypted TLS 1.2 traffic of a site using RSA key exchange. Years later the server's private key leaks (a breach, a bug such as a memory disclosure, or a legal order). All stored sessions can now be decrypted. With ECDHE they could not, because the ephemeral keys are gone. The same reasoning motivates PSK + DHE as a **hedge against future quantum computers** breaking DH.
+
+</Callout>
+
+<KeyPoints>
+
+- FS = long-term key compromise does not expose past session keys.
+- Needs ephemeral DH. RSA key transport, PSK-only and 0-RTT data have no FS.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-40"]} />
+
+## Record protocol
+
+The **record layer** splits application data into **records**, each protected by the negotiated **AEAD** with the sender's write-key. The per-record nonce comes from the write-IV and a 64-bit **sequence number** (reset to 0 at connection start and at KeyUpdate). The sequence number is not sent but implied, so **reordering, deletion or replay of records is detected**: the AEAD check fails.
+
+Earlier versions used **MAC-then-encrypt** with CBC (and RC4). The authentication lecture explains the consequence. The receiver must **decrypt before checking the tag**, which enables **padding-oracle attacks** (SSL 3.0, TLS 1.0–1.2 CBC suites). TLS 1.3's AEAD-only design removes this class of attack.
+
+<Compare title="Record protection: TLS 1.2 legacy vs TLS 1.3" left="Legacy (MAC-then-encrypt CBC / RC4)" right="AEAD (TLS 1.3)" rows={[
+  ["Construction", "HMAC over plaintext, then pad and CBC-encrypt, or RC4", "AES-GCM, AES-CCM, ChaCha20-Poly1305"],
+  ["Order of checks", "Decrypt first, then check padding and MAC", "Verify tag as part of decryption, release nothing if invalid"],
+  ["Known problems", "Padding oracles, timing. RC4 keystream biases", "Nonce must never repeat (ensured by sequence numbers)"],
+]} />
+
+<KeyPoints>
+
+- Records are AEAD-protected. Nonce = write-IV with a 64-bit sequence number, so replay/reorder is detected.
+- MAC-then-encrypt CBC leads to padding oracles. RC4 has biases. TLS 1.3 removed both.
+
+</KeyPoints>
+
+## Attacks on SSL/TLS
+
+The book does not detail individual TLS attacks. It refers to "the long history of attacks on SSL and TLS" in its endnotes. These attack classes are covered in the course material:
+
+- **MITM via rogue or mis-issued certificates.** The cryptography is fine, but the PKI fails (DigiNotar). Countermeasures: CT, careful root programmes.
+- **Certificate validation bugs** in clients: missing hostname check, ignoring basicConstraints. The attacker presents any valid certificate and the client accepts it.
+- **Revocation bypass**: block the OCSP/CRL fetch, and the browser fails open.
+- **Downgrade attacks**: interoperability keeps old versions and weak options around, and an active attacker forces their use. Protection: the transcript is covered by the signature and Finished MACs. Disabling legacy versions (TLS 1.0/1.1 deprecated) removes the target.
+- **0-RTT replay** of early data (TLS 1.3).
+- **Weak ciphers**: **RC4** keystream biases allow plaintext recovery in TLS. The stream cipher lecture cites password recovery with about $2^{26}$ encryptions and the NOMORE attack (cookie decryption in about 75 h). RC4 was removed from browsers in 2016.
+- **Padding oracles** on MAC-then-encrypt CBC (SSL 3.0, TLS 1.0–1.2).
+- **Weak randomness**: the Netscape SSL seed from time + PID (1995) and the Debian OpenSSL entropy bug (2006–08) made keys guessable (RNG lecture).
+
+<Deep title="Named attacks you may meet elsewhere (not in the book)">
+
+General knowledge, for orientation only:
+- **Bleichenbacher (1998)**: padding-oracle attack on RSA PKCS#1 v1.5 *encryption* in SSL key transport. It is one reason RSA key transport was dropped.
+- **BEAST (2011)**: exploited predictable CBC IVs in TLS 1.0.
+- **Lucky Thirteen (2013)**: timing side channel in CBC MAC-then-encrypt processing.
+- **POODLE (2014)**: padding oracle in SSL 3.0 CBC, combined with a downgrade to SSL 3.0.
+- **Heartbleed (2014)**: an OpenSSL *implementation* bug (heartbeat buffer over-read) that leaked server memory, including private keys.
+- **FREAK / Logjam (2015)**: downgrades to deliberately weak "export-grade" RSA / 512-bit DH.
+
+</Deep>
+
+<KeyPoints>
+
+- Most real TLS breaks: PKI failures, validation bugs, downgrade to legacy options, weak primitives (RC4, CBC MtE), bad randomness, and implementation bugs.
+- TLS 1.3 answers: no legacy algorithms, AEAD only, transcript-signed handshake, FS by default.
+
+</KeyPoints>
+
+## Wi-Fi security
+
+### Architecture and the naive design
+
+A Wi-Fi **client** (station) connects to an **access point (AP)**. 802.11 protection covers **only this first wireless hop**. The rest of the path needs separate protection (e.g. TLS). Radio is trivially eavesdropped, so link encryption matters.
+
+**Naive coffee-shop design** (essentially WEP, about 1999): every client derives the *same* encryption key from the posted password. Any customer can then decrypt any other's traffic. The fix is to use the password only as input to an **authenticated key-establishment** protocol that gives each client **unique keys**.
+
+**WEP flaws** (1997–99):
+
+- uses **RC4** with a cleartext **24-bit IV** + PSK (40-bit, later 104-bit), which causes keystream reuse;
+- the same secret is used for authentication and encryption;
+- no key management;
+- efficient **full RC4 key recovery** (the FMS attack, per the stream cipher slides).
+
+It was not publicly reviewed before deployment.
+
+### Key hierarchy: PSK, PMK, PTK
+
+```mermaid
+flowchart TB
+  PW["Wi-Fi password"] --> PSK["PSK"]
+  PSK -- "WPA2-Personal: PMK = PSK" --> PMK["PMK (pairwise master key)"]
+  PSK -- "WPA3-Personal: SAE protocol" --> PMK
+  AS["Enterprise: EAP method with Authentication Server"] --> PMK
+  PMK --> KDF["PRF with MAC addresses and client and AP nonces"]
+  KDF --> PTK["PTK = KCK + KEK + TK"]
+```
+
+- **PMK** (pairwise master key, 256 bits): from SAE (WPA3-Personal), from an **EAP** method with an external **Authentication Server** (Enterprise, since 802.11i in 2004), or, in WPA2-Personal, **PMK = PSK**.
+- **PTK** = PRF(PMK, "Pairwise key expansion", MAC addresses of client and AP, both 256-bit nonces), split into:
+  - **KCK** (key confirmation key): MICs in the 4-way handshake;
+  - **KEK** (key encryption key): wraps the group key GTK;
+  - **TK** (temporal key): encrypts the frames.
+- PTK lengths: 384 bits (CCMP-128: 128+128+128), 512, or 704 bits (192-bit mode).
+
+### Four-pass handshake
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant A as Access point
+  A->>C: nonceA
+  Note over C: derive PTK from PMK and nonces
+  C->>A: nonceC and optionsC with MIC under KCK
+  Note over A: derive PTK, check MIC
+  A->>C: nonceA, optionsA, GTK wrapped under KEK, with MIC under KCK
+  C->>A: Ack with MIC under KCK
+  Note over C,A: encrypt frames with TK
+```
+
+It gives key confirmation of the PMK, mutual liveness/anti-replay (fresh nonces), integrity cross-check of the earlier negotiated options (anti-downgrade), and delivery of the group key.
+
+<Callout type="danger" title="WPA2-Personal weakness (PMK = PSK)">
+
+The PTK is a deterministic function of the PSK and **values visible on air** (MAC addresses, nonces). Therefore:
+1. **Anyone knowing the Wi-Fi password** (every coffee-shop customer) can compute other users' session keys from their observed handshake.
+2. An attacker who does **not** know the password records the first two handshake messages. They then run an **offline dictionary attack**: guess password, derive PTK, check the MIC. Weak human passwords fall quickly.
+
+**Fix (WPA3-Personal):** derive the PMK with **SAE**, a PAKE. Each association gets a fresh random PMK, passive attackers cannot test password guesses offline, and even knowing the password does not reveal another user's session keys.
+
+</Callout>
+
+### Cipher suites: CCMP and GCMP
+
+- **AES-CCMP**: AES in **CCM** = counter mode + CBC-MAC (MAC-then-encrypt), an AEAD (headers authenticated, not encrypted). 128- or 256-bit keys. The MIC is 8 bytes of a 16-byte CBC-MAC for CCMP-128 (16 bytes for CCMP-256). The **48-bit packet number (PN)** is part of the 104-bit CTR nonce (with the source MAC address). It increments per frame, so the **keystream is never reused**, and frames with a non-increasing PN are **rejected as replays**. The same TK is used for both CTR and CBC-MAC, acceptable as one combined algorithm.
+- **AES-GCMP** (802.11ac, 2013): Galois/Counter mode (encrypt-then-MAC, GMAC over GF($2^{128}$)). It is faster and preferred. The MIC is always 16 bytes, the nonce 96 bits.
+
+### WPA3 and history
+
+<Timeline items={[
+  { year: "1997", title: "802.11 with WEP", text: "RC4, no key management, keystream reuse, full key recovery." },
+  { year: "2002", title: "WPA (TKIP)", text: "Stop-gap patch still on RC4 to reuse existing hardware." },
+  { year: "2004", title: "802.11i / WPA2", text: "Mandatory AES-CCMP, optional TKIP, Authentication Server, 4-pass handshake." },
+  { year: "2011–12", title: "SAE added", text: "PAKE for the PMK (book table: 802.11s 2011, text: 802.11-2012)." },
+  { year: "2013", title: "802.11ac", text: "AES-256 keys and GCMP." },
+  { year: "2016", title: "802.11-2016", text: "Personal mode PMK from SAE instead of PSK." },
+  { year: "2018", title: "WPA3", text: "192-bit Enterprise mode, PMF mandatory, SAE in Personal mode." },
+]} />
+
+WPA3 features:
+
+- no legacy algorithms (WEP, TKIP, RC4, SHA-1);
+- **SAE mandatory** in Personal mode (WPA3-SAE);
+- **Protected Management Frames (PMF)** mandatory. They stop forged disassociate/deauthenticate frames used for rogue-AP and hijacking attacks;
+- **WPA3-Enterprise-192-bit**: GCMP-256, HMAC-SHA-384, 704-bit PTK, RSA/DH of at least 3072 bits or P-384. P-384 gives 192-bit security because the best attacks cost about the square root of the group size, $\sqrt{2^{384}} = 2^{192}$.
+
+<Compare title="WPA3 /Only vs /Transition modes" left="/Only" right="/Transition" rows={[
+  ["Allows WPA2", "No", "Yes (WPA2 with AES)"],
+  ["Priority", "Security", "Interoperability with old devices"],
+  ["Risk", "Old devices cannot connect", "**Downgrade attack**: trick a WPA3-capable device into WPA2-Personal (PMK = PSK), so the offline dictionary attack applies again"],
+]} />
+
+### SAE / Dragonfly
+
+**SAE (Simultaneous Authentication of Equals)** is a **balanced PAKE** (password-authenticated key exchange). Both sides perform the same steps. Goals: resist offline guessing even with weak passwords, mutual authentication, and **forward secrecy** (DH-based). Sketch in a prime-order subgroup $Q$ of $\mathbb{Z}_p^*$, with $W$ derived from the password:
+
+<Formula title="SAE shared secret">
+
+Each party picks random $r, m$ and sends a scalar and an element: Alice sends $a = r_a + m_a \bmod q$ and $M_a = W^{-m_a}$, Bob sends $b = r_b + m_b \bmod q$ and $M_b = W^{-m_b}$. Alice computes
+
+$$
+k = (W^{b} M_b)^{r_a} = W^{r_a(b - m_b)} = W^{r_a r_b} \pmod p
+$$
+
+and Bob gets the same $W^{r_a r_b}$. Confirmation values $c = \text{KDF}(k, \dots)$ are exchanged. Then $k_S = \text{KDF}(k, M_a \| M_b \| a \| b)$ becomes the PMK.
+
+</Formula>
+
+Each party must **validate** the received values: $2 \le M \le p-1$, $M^q \equiv 1 \pmod p$ (in the subgroup), $2 \le a \le q-1$ (resp. $b$), and the peer's values differ from its own (to stop reflection). The first two checks were **missing in early versions**, which enabled **small-subgroup attacks**.
+
+**SAE-PK**: SAE does not stop a **rogue AP** run by someone who *knows* the posted password. SAE-PK makes the "password" a truncated hash of the AP's public key, and the AP signs session data. Rarely deployed.
+
+<KeyPoints>
+
+- PSK → PMK → PTK (KCK, KEK, TK). The 4-pass handshake confirms the PMK with nonces.
+- WPA2-Personal: PMK = PSK, so password holders derive others' keys, plus the **offline dictionary attack** on the recorded handshake.
+- WPA3-Personal: **SAE** (balanced PAKE, FS). Enterprise uses EAP + AS. /Transition enables downgrade.
+- CCMP = CTR + CBC-MAC with a 48-bit PN (no keystream reuse, replay check). GCMP is faster.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-17", "pki-tls-43"]} />
+
+## Bluetooth pairing
+
+### Setting
+
+The two devices are a **central** (initiator, e.g. a phone) and a **peripheral** (e.g. earbuds). There are two stacks:
+
+- **Bluetooth Classic** (BR/EDR, since 1.0 in 1999; legacy encryption with the E0 stream cipher);
+- **Bluetooth Low Energy** (LE, since 4.0 in 2010).
+
+Data is primarily protected with **AES-CCM, 128-bit keys**. Sessions have three stages: **discovery** (48-bit BD_ADDR), **pairing**, and data exchange.
+
+Bluetooth-specific challenges:
+
+- huge vendor diversity, with interoperability expected out of the box;
+- very different I/O capabilities (no screen or keypad);
+- other, possibly rogue, devices in range;
+- **no PKI and no pre-existing trust**.
+
+<Definition term="Pairing vs bonding">
+
+**Pairing** is the process of establishing a shared secret, by combining an ECDH result with nonces and device addresses. The result is the **link key** (Classic) or **long-term key, LTK** (LE). Devices are **bonded** while they keep this key stored for future sessions. Fresh session encryption keys are derived from it.
+
+</Definition>
+
+### Four association models (Secure Simple Pairing)
+
+All four use **ECDH** (P-192, or P-256 for Secure Connections), so all resist **passive** eavesdroppers. They differ in **authentication against MITM**:
+
+| Model | User action | Stops MITM? | Notes |
+|---|---|---|---|
+| **Just Works (JW)** | none | **No** | Unauthenticated ECDH. Easiest, least secure. |
+| **Passkey Entry (PE)** | enter a 6-digit **secret** shown on one device (or chosen by the user) on the other | Yes | Passkey must be **fresh and secret per run**. |
+| **Numeric Comparison (NC)** | compare 6 digits on two displays, press yes/no | Yes | The digits are **not secret** (computed from public values). |
+| **Out-of-Band (OOB)** | e.g. NFC, QR code | Yes | Strongest if the OOB channel and protocol are good. |
+
+**Method selection**: each device announces its I/O capabilities and three bits: MITM, authentication, OOB-data. If any device has OOB data, the OOB method is used. If neither sets MITM, Just Works is used. Otherwise a table picks the best method from the I/O pair. Examples: earbuds + phone gives JW, keyboard + display-only PC gives PE, watch + phone gives NC (LE 4.2+). If JW results but authentication was required, pairing fails.
+
+### Numeric Comparison protocol and why the commitment
+
+```mermaid
+sequenceDiagram
+  participant A as Device A (initiator)
+  participant B as Device B (responder)
+  A->>B: PKa
+  B->>A: PKb
+  Note over A,B: DHkey = ECDH shared secret
+  B->>A: CB = f(PKb, PKa, NB) commitment
+  A->>B: NA
+  B->>A: NB
+  Note over A: check CB, then both show 6 digits of g(PKa, PKb, NA, NB)
+  Note over A,B: user confirms numbers match on both devices
+  A->>B: EA = h(DHkey, nonces, IO caps, addresses)
+  B->>A: EB = h(DHkey, nonces, IO caps, addresses)
+```
+
+<Callout type="exam" title="Why is the commitment CB needed?">
+
+Without it, a MITM who substituted both public keys would see $N_A$ before choosing the nonce sent to A. They could try about $10^6$ values $N_B'$ until A's displayed number equals B's. The user would see matching digits and approve. The **commitment forces B (and so the attacker) to fix $N_B$ before seeing $N_A$**. The attacker must then guess blindly, so the success probability is **$10^{-6}$ per attempt**.
+
+</Callout>
+
+**Passkey Entry** reveals the 20-bit passkey ($10^6 \approx 2^{20}$) **one bit per round over 20 rounds**, with a commitment in each round. With a single 20-bit round, a MITM could take A's commitment and opened nonce and **brute-force the passkey offline** (about $2^{19}$ tries expected) in real time, then pair with B. With 1-bit rounds, the attacker must guess each bit before A reveals it, giving success about $2^{-20}$. **Reusing a passkey** breaks PE, because an observer learns one bit per round.
+
+<Compare title="Passkey Entry vs Numeric Comparison" left="Passkey Entry" right="Numeric Comparison" rows={[
+  ["Devices", "Keypad on at least one side (display + keypad, or two keypads)", "Two displays + yes/no input"],
+  ["6-digit value", "**Secret**, fresh one-time passkey", "**Not secret**, hash of public values"],
+  ["Mechanism", "20 rounds of 1-bit commitments", "Commitment CB, then the user compares"],
+  ["MITM success", "About $2^{-20} \\approx 10^{-6}$ per run", "$10^{-6}$ per run"],
+  ["Pitfall", "Passkey reuse reveals it", "Users confuse the two: **method confusion attack** (one device does PE, the other NC)"],
+]} />
+
+### Legacy issues and SCO mode
+
+- LE 4.0–4.1 "SSP" (the book calls it **pseudo-SSP**) used PIN-based protocols, not ECDH. JW and PE were **easily broken**. ECDH and NC were added in 4.2.
+- The **invalid curve point attack** led Bluetooth 5.1 to require checking that received public keys lie on the curve. The **key-size downgrade** attack exploited key negotiation.
+- **Secure Connections Only (SCO / "FIPS") mode**: only AES-CCM-128 + P-256 ECDH with an **authenticated** method (no JW). It refuses to downgrade to old devices, so security wins over interoperability. It is rarely the default.
+
+<KeyPoints>
+
+- Pairing = ECDH + user-assisted authentication. Bonding = storing the link key / LTK.
+- JW: no MITM protection. PE: fresh secret passkey, 20 one-bit rounds. NC: non-secret digits + commitment. OOB: external channel.
+- MITM success for PE/NC is about $10^{-6}$ per run. Six digits is a usability/security trade-off.
+- Recurring theme in TLS, Wi-Fi and Bluetooth: legacy support enables **downgrade** attacks.
+
+</KeyPoints>
+
+<Quiz ids={["pki-tls-18", "pki-tls-19", "pki-tls-44"]} />
+
+## Exam cheat sheet
+
+**Why certificates.** Public keys need *authenticity*, otherwise MITM substitution works. Distribution options: announcement (forgeable), directory (tamperable), online authority (bottleneck), **certificates** (CA signs name↔key once, verified offline).
+
+**Certificate** = CA signature over (version, serial, sigAlg, issuer, validity, subject, subjectPublicKeyInfo, [v2 unique IDs], [v3 extensions]). The signed part is tbsCertificate, and sigAlg appears inside and outside. X.509 (ITU-T 1988), v3 extensions (1994), PKIX = RFC 5280. ASN.1 + **DER** give unique encodings for signing.
+
+**CA duties**: check identity/authorisation, **proof of possession** (signed CSR, PKCS#10), provide revocation status.
+
+**Extensions**: unknown + **critical ⇒ reject**, non-critical ⇒ may ignore. SAN (hostnames), **basicConstraints** (cA, pathLen: 0 = only end entity may follow), nameConstraints (permitted/excluded subtrees), keyUsage/EKU (OCSPSigning), authority/subject key ID, CRL DP, AIA (OCSP URL), policies (OID, anyPolicy `2.5.29.32.0`), policyMappings, policyConstraints.
+
+**Trust anchor**: preinstalled CA key, trusted because of *how it was installed*. Self-signed signature proves nothing. **Chain**: $C_1..C_n$, subject($C_i$) = issuer($C_{i+1}$). **Validate**: signature, validity, revocation, name chaining, cA + pathLen, keyUsage, name constraints, policies, unknown critical extensions, **hostname**.
+
+**CP vs CPS**: CP = what rules (OID, applicability). CPS = how the CA implements them.
+
+**Trust models**: single-root hierarchy, **many-root browser** (any CA for any domain, so weakest link), cross-certification ($n^2$) / bridge CA ($n$), **PGP web of trust** (user endorsements, no CA).
+
+**Revocation**:
+
+| | How | + | − |
+|---|---|---|---|
+| CRL | signed list of serials + date + reason, periodic | offline, untrusted distribution | stale, big, peak loads (~150 GB/s slide example), blockable |
+| OCSP | query serial + hash(issuer name, issuer key), signed good/revoked/unknown | fresh, small | latency, load, **privacy**, fail-open |
+| Stapling | server attaches CA-signed OCSP response | no latency, no privacy leak, less load | slightly stale, can't be forged by server |
+| Short-lived | don't renew | no infrastructure | frequent reissue (needs automation) |
+
+Reliance: conservative (invalid unless confirmed) vs liberal (valid unless told otherwise). Roots offline, intermediates issue. Trust anchors need software updates to remove.
+
+**PKI**: subject, CA, RA, repository, relying party. Escrow (third party, no knowledge of subject) vs backup vs archive. **Back up decryption keys only.** CMP (out-of-band secret + MAC), SCEP/EST, **ACME** (account key, HTTP `/.well-known/acme-challenge/<token>` or DNS TXT `_acme-challenge`, CSR = PoP). DV (domain control) vs OV/EV (human identity checks). CA/B Forum: TLS certs at most 398 days, short-lived at most 10 days (2024–26), then 7.
+
+**CA compromise**: DigiNotar 2011, rogue `*.google.com`, MITM in Iran, logs altered so extent unknown, root removed, bankrupt. Symantec distrusted 2018. Pinning (RFC 7469) abandoned.
+
+**CT**: public, append-only, verifiable logs. Merkle tree (SHA-256). Inclusion proof = $\lceil\log_2 n\rceil$ sibling hashes. Consistency proof = old root is the left child. STH = signed root. **SCT** = signed promise to log within **MMD** (e.g. 24 h), not a proof. Delivery: embedded (precertificate with **critical poison** extension), OCSP staple, TLS extension. At least 2 logs. Detects, does not prevent.
+
+**TLS**: handshake + record layer. History: SSL 2.0 1995, SSL 3.0 1996, TLS 1.0 1999, 1.1 2006, 1.2 2008, 1.3 2018.
+
+**TLS 1.3**: 1-RTT. ClientHello (randoms, suites, groups, sig algs, key_share, PSK) → ServerHello (key_share) → *encrypted* EncryptedExtensions, Certificate, **CertificateVerify** (signature over transcript hash), **Finished** (HMAC transcript) → client Finished. HelloRetryRequest if group unsupported. Modes: (EC)DHE [FS] / PSK-only [no FS, 0-RTT] / PSK+(EC)DHE [FS, quantum hedge]. **0-RTT: replay + no FS.** Cipher suite = (AEAD, hash), e.g. `TLS_AES_256_GCM_SHA384`. Sig: ECDSA, EdDSA, RSA-PSS. HKDF schedule: Early → Handshake → Master secret, traffic secrets, resumption secret (NewSessionTicket). Nonce = write-IV + 64-bit seq. KeyUpdate ratchets traffic secrets. Randoms give fresh keys and replay protection, **not FS**.
+
+**1.2 → 1.3**: removed RC4, 3DES, MD5, SHA-1, CBC MtE, static RSA/DH, DSA, PKCS#1 v1.5 signatures. AEAD only (GCM, CCM, ChaCha20-Poly1305). Encrypted handshake. Decoupled negotiation. 0-RTT. 1-RTT instead of 2-RTT.
+
+**Forward secrecy**: long-term key leak does not reveal past sessions. Needs ephemeral DH. RSA key transport has no FS.
+
+**Attacks**: rogue certs/MITM, validation bugs, revocation fail-open, downgrade, 0-RTT replay, RC4 biases, padding oracles (MtE CBC), weak RNG (Netscape, Debian).
+
+**Wi-Fi**: protects the first hop only. WEP (RC4, 24-bit IV, key recovery) → WPA/TKIP (2002) → WPA2 (2004, CCMP, AS, 4-pass) → WPA3 (2018: SAE, PMF, 192-bit mode). PSK → PMK → PTK = KCK + KEK + TK, PRF(PMK, MACs, nonces). **WPA2-Personal PMK = PSK**: password holders derive others' keys + offline dictionary attack on the recorded handshake. **SAE** = balanced PAKE, FS, validate $M^q = 1$ (small-subgroup). /Transition gives downgrade. CCMP = CTR + CBC-MAC, 48-bit PN (no keystream reuse, replay check). GCMP faster. 192-bit: GCMP-256, SHA-384, P-384.
+
+**Bluetooth**: no PKI. Pairing (ECDH) vs bonding (stored link key/LTK). JW (no MITM) / PE (fresh secret passkey, 20 one-bit rounds) / NC (public 6 digits + commitment CB) / OOB. MITM success about $10^{-6}$ per run. Without CB: attacker grinds about $10^6$ nonces. Method confusion (PE vs NC). Legacy LE pseudo-SSP broken. SCO mode = P-256 + AES-CCM + authenticated only.

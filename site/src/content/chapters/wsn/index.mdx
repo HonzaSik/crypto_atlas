@@ -1,0 +1,853 @@
+A **wireless sensor network (WSN)** is a large set of tiny, cheap, battery-powered devices ("motes") that measure something in the physical world – temperature, pressure, movement – and pass the readings over short-range radio, hop by hop, to a few powerful **base stations**. Classic cryptography assumes strong devices that are physically safe and a network that is always connected. A WSN breaks all three assumptions. Nodes are weak, the attacker can pick them up and read their memory, and the network may be disconnected on purpose. This chapter explains why the textbook key-management solutions (one master key, pairwise keys, a trusted third party, PKI) fail here. It then covers the ideas that replaced them: **probabilistic key pre-distribution** (Eschenauer–Gligor), **Key Infection** under a weaker attacker model, and **secrecy amplification**. It also covers the SPINS protocols (SNEP, µTESLA), the automated optimisation of protocols with evolutionary algorithms, and the clash between **privacy mechanisms** and **intrusion detection**.
+
+The lecture's message, which can come up as a "general principle" question: in WSNs, security is a **trade-off between resources spent and the value protected**, protocols must **tolerate partial compromise**, and a **probabilistic** view of security fits better than all-or-nothing guarantees.
+
+## What is a WSN
+
+### Hardware and applications
+
+A sensor node (mote) is a tiny embedded computer with a radio and a sensor. The lecture gives two typical classes of hardware:
+
+| Property | Low-end node | Higher-end node |
+|---|---|---|
+| CPU | 8-bit | 32-bit |
+| RAM | ~1 kB | 256 kB SRAM |
+| Flash | ~$10^2$ kB | 32 MB |
+| Radio / power | short-range radio, battery | short-range radio, battery |
+| Price | currently ~10–100 USD or more (target: around 1 USD) | |
+
+Every node carries a condition sensor (temperature, pressure, …).
+
+**Applications** named in the lecture:
+
+- medical monitoring;
+- scientific monitoring (animals, geology);
+- industrial monitoring (condition of bridges and tunnels);
+- agriculture (field conditions);
+- emergency response networks (fire detection);
+- military (enemy movement, snipers, vehicles).
+
+<Definition term="Wireless sensor network (WSN)">
+
+A network of many ($10^2$–$10^6$) cheap, resource-constrained, battery-powered sensor nodes and a few powerful base stations. The nodes are deployed randomly (e.g. dropped from a plane), communicate over short-range radio in a multi-hop fashion, and their neighbours are not known before deployment.
+
+</Definition>
+
+### Network characteristics
+
+A large-scale WSN has these properties (all from the lecture):
+
+- **Size:** $10^2$ to $10^6$ sensor nodes (cheap, weak) plus a few powerful base stations.
+- **Random deployment:** nodes are scattered, e.g. from a plane.
+- **Distributed:** the network covers large areas.
+- **Ad hoc:** a node's position and neighbours are **not known in advance**. This one property rules out simply pre-loading "the key for my neighbour".
+- **Topology:** flat or hierarchical.
+- **Multi-hop communication:** a message reaches the base station through several relays.
+- **Local aggregation:** data are combined (aggregated) inside the network to save transmissions.
+- **Application-dependent,** with a wide range of parameters. No single protocol fits every deployment.
+
+### Why security matters
+
+- **Sensitive data:** military applications, medical information, location data (privacy).
+- **Commercially valuable information:** the data can be sold, so leaking it costs the owner money. Know-how is also at stake, e.g. in agricultural monitoring.
+- **Protection against vandalism:** fake reports of distant, non-existent fires would tie up the fire brigades.
+
+### How WSNs differ from classic networks
+
+These differences drive every design choice later in the chapter:
+
+1. **Battery power is the scarce resource.** A personal network should run for days (nobody wants to change batteries too often). A large monitoring network should run for years (nobody wants to visit every node in a forest each month). **Both communication and computation cost energy.** Sending bits over the radio is especially expensive, so protocols must minimise messages.
+2. **Nodes can be captured.** The attacker can pick a node up, **extract all its secrets** and put it back as a **malicious node**. Nodes are **not tamper resistant**, because tamper resistance would make the network too expensive.
+3. **Links can be temporary and the network is often disconnected.** This happens **by design**, when radios sleep to save energy, or **by necessity**. The lecture's example is a whale-monitoring network (SWIM), where tags are only occasionally in contact.
+
+<Callout type="exam" title="Typical question: why not just use tamper-resistant chips?">
+
+Tamper-resistant hardware is **not a panacea**. It is **expensive**: the lecture quotes a memory card (SLE4428) at about \$1 and a crypto smartcard (SLE66/88) at \$10–30. Compare that with a node whose target price is about \$1. And a **skilled attacker can break it anyway** [Ko98]. So WSN protocols must assume that **captured nodes reveal all their keys**.
+
+</Callout>
+
+<KeyPoints>
+
+- WSN: $10^2$–$10^6$ weak nodes (8-bit CPU, ~1 kB RAM), battery powered, short-range radio, multi-hop, random deployment, **neighbours unknown in advance**.
+- Energy is the key resource: **communication and computation are expensive**, so we count messages.
+- Nodes are **not tamper resistant**: capture means all keys are extracted, and the node may be returned as a malicious node.
+- The network may be **disconnected** (sleeping radios, or sporadic contact as in SWIM).
+- Security goals: confidentiality of sensitive or commercial data and protection against false reports (vandalism).
+
+</KeyPoints>
+
+<Quiz ids={["wsn-01", "wsn-02", "wsn-03"]} />
+
+## Attacker models
+
+An **attacker model** states what the adversary can do: which messages they can see or change, and whether they can get into devices. The WSN lecture contrasts three views.
+
+### Classic model (Needham–Schroeder)
+
+<Definition term="Classic (Needham–Schroeder) attacker model">
+
+Introduced with the Needham–Schroeder protocols (1978). The attacker can **eavesdrop on and interfere with all communication**: record, modify, replay and inject messages. The **internals of nodes are safe**: secret keys and the encryption process cannot be reached.
+
+</Definition>
+
+This is the usual model for protocols on the Internet. It is strong on the network side but assumes the endpoints are secure.
+
+### Strong model for WSN
+
+Apply the classic model to WSNs and the attacker becomes even **stronger**:
+
+- nodes are **not tamper resistant**, so keys **can be extracted** from captured nodes;
+- communication is expensive and memory is limited, so defenders cannot add heavy countermeasures.
+
+<Definition term="Strong attacker model (WSN)">
+
+The classic attacker who controls all communication, **plus** the ability to **capture nodes and extract all their secrets**. The lecture calls this the **strong attacker model**.
+
+</Definition>
+
+Against this attacker, any secret sent in plaintext is lost, and any key stored on a captured node is lost.
+
+### Weaker (realistic) model
+
+The weaker attacker model drops the unrealistic assumption that the attacker sees everything from the first second.
+
+<Definition term="Weaker attacker model (Key Infection model)">
+
+1. The **pre-distribution site is trusted**: nothing leaks before the nodes are deployed.
+2. The attacker can **capture a fraction of the nodes** (physical gathering).
+3. The attacker can **extract all keys** from a captured node (no tamper resistance).
+4. The attacker can **monitor only a fraction of the communication links**, and only for a **short interval after deployment**. After that interval we again assume the **strong model**.
+
+This is the setting of the **Key Infection** approach.
+
+</Definition>
+
+Why is it realistic? Thousands of nodes are dropped over a large area and set up their keys within seconds. An attacker would need eavesdropping devices everywhere at exactly that moment. A few devices placed at random will overhear only some links.
+
+<Compare title="Strong vs weaker attacker model" left="Strong model" right="Weaker model" rows={[
+  ["Eavesdropping", "**All** links, all the time", "Only a **fraction** of links, only **shortly after deployment**; then strong model"],
+  ["Active interference", "Record, modify, replay, inject", "Not during the initial key setup (only passive monitoring of some links)"],
+  ["Node capture", "Yes, all keys extracted", "Yes, a fraction of nodes, all keys extracted"],
+  ["Pre-distribution site", "–", "Trusted"],
+  ["Consequence", "Plaintext key exchange is useless", "**Plaintext key exchange** between neighbours is acceptable (Key Infection)"],
+]} />
+
+A third attacker appears in the privacy part of the lecture. The **global (passive) eavesdropper** hears **every transmission in the whole network** but does not break the encryption. It does traffic analysis: who sends when, and how much. Against this attacker we need **unobservability**, not just confidentiality (see the section on privacy).
+
+### Network lifetime phases
+
+The lecture shows a timeline of a network's life under the weak attacker model:
+
+```mermaid
+flowchart LR
+  A["Key pre-distribution (trusted site)"] --> B["Physical deployment"]
+  B --> C["Neighbour discovery"]
+  C --> D["Node authentication"]
+  D --> E["Link key setup"]
+  E --> F["Key update: secrecy amplification"]
+  F --> G["Message routing"]
+  G --> H["Node re-deployment"]
+  H --> I["New-to-old node authentication"]
+  I --> J["Link key setup"]
+  J --> G
+```
+
+- **Before deployment** (key pre-distribution): the site is trusted, and nothing is monitored.
+- **Deployment, neighbour discovery, authentication and link key setup:** the attacker monitors **only a fraction of the links**.
+- **From then on: all links are monitored** (strong model). In this phase the nodes run **key update (secrecy amplification)** and normal **message routing**.
+- Later, **new nodes can be re-deployed**. They must authenticate to the old nodes and set up link keys, and then routing continues.
+
+<Callout type="exam" title="Exam: describe the attacker of Key Infection">
+
+A short full-mark answer covers four points. (1) The pre-distribution site is trusted. (2) The attacker captures a fraction of nodes and extracts all their keys. (3) The attacker monitors only a **fraction** of the links, and only during a **short period after deployment**. (4) After that, the strong model applies. Do not forget the **time restriction**: it is what makes plaintext key exchange acceptable.
+
+</Callout>
+
+<KeyPoints>
+
+- Classic (Needham–Schroeder, 1978): attacker controls all **communication**, but **nodes are safe**.
+- Strong WSN model: classic attacker **plus node capture with key extraction**.
+- Weaker model (Key Infection): trusted pre-distribution, capture of a fraction of nodes, **partial eavesdropping only shortly after deployment**, then the strong model again.
+- Global passive eavesdropper: hears all traffic and does traffic analysis. It is the relevant attacker for privacy (location privacy).
+
+</KeyPoints>
+
+<Quiz ids={["wsn-04", "wsn-05", "wsn-06"]} />
+
+## Why classic key setup fails
+
+**Key establishment** (getting shared secret keys into the right pairs of nodes) is the **basic building block** for almost every other security protocol, including **secure routing**. The lecture goes through the classic options and shows why each one fails. For every scheme, ask three things: how much **memory** it needs, how much **energy or communication** it costs, and what one **captured node** gives the attacker.
+
+### Global master key
+
+Every node carries the same network-wide key.
+
+- **Perfect in terms of memory**: one key per node.
+- **Fails completely when a single node is captured.** The extracted key decrypts and forges all traffic in the whole network. It is a **single point of failure**.
+
+### Full pairwise keys
+
+Every pair of nodes gets its own unique key, so each node stores $N-1$ keys.
+
+- **Only links to the captured node are compromised.** Links between other nodes stay secure, which is good resilience.
+- **Not scalable in memory.** The lecture gives $10^3$–$10^5$ keys per node for realistic network sizes. A node with ~1 kB RAM cannot store this. Example: for $N = 10\,000$ nodes and 128-bit (16-byte) keys, each node needs $9\,999 \cdot 16$ B ≈ 156 KiB.
+- **A key from a captured node can be used everywhere.** The captured node shares a valid key with **every** other node. So the attacker can talk to (and impersonate the captured node to) any node in the network, and can place clones of it anywhere.
+
+### Trusted third party (base station)
+
+Every link key is established with the help of the base station, a key distribution centre.
+
+- **Good control:** the base station knows and manages every key.
+- **Communication is multi-hop and energy expensive.** Each key request travels across many hops to the base station and back.
+- **The network may be temporarily disconnected,** so the base station may be unreachable.
+
+### Asymmetric cryptography and PKI
+
+Every node has its own private/public key pair and a certificate.
+
+- **Only links to the captured node are compromised.** Capture compromises only the node itself.
+- Easy **node-to-node authentication** and **broadcast authentication** (signatures). This is why the lecture calls the PKI keying model "suitable for WSNs" in principle.
+- **High computational and memory overhead.** The lecture's numbers: one **ECDSA signature verification takes about 2.5 s** and needs **18 KB ROM and 1.5 KB RAM** on an 8-bit processor with 4 KB RAM and less than 128 KB EEPROM.
+- **The key from a captured node can be used everywhere** (its certificate is valid network-wide).
+- **Revocation is hard.** Distributing revocation lists in a disconnected, energy-limited network is costly.
+- **Dedicated hardware circuits** for public-key crypto would **increase node cost**.
+
+<Compare title="Classic key establishment options in WSN" left="Strength" right="Why it fails in WSN" rows={[
+  ["Global master key", "Minimal memory (1 key)", "Capture of **one** node compromises the **whole** network"],
+  ["Full pairwise keys", "Capture compromises only links of the captured node", "$N-1$ keys per node: does not scale ($10^3$–$10^5$ keys); the captured node's keys work with everyone"],
+  ["Trusted third party / base station", "Central control of every key", "Multi-hop, energy-expensive communication; base station unreachable when the network is disconnected"],
+  ["Public-key crypto / PKI", "Capture compromises only that node; easy (broadcast) authentication", "ECDSA verify ≈ 2.5 s, 18 KB ROM; hard revocation; HW accelerators raise cost"],
+]} />
+
+<Callout type="exam" title="Summary sentence the graders like">
+
+"Classic solutions fail: a **single network-wide key** is a single point of failure, **pairwise keys** need too much memory, and **asymmetric crypto / TTP** costs too much CPU, battery and communication. Tamper-resistant hardware is too expensive and still breakable." The lecture adds that classic solutions often **cannot be used without modification** because of platform limits (energy, memory, speed), so **new ideas are needed**.
+
+</Callout>
+
+<KeyPoints>
+
+- Key establishment is the building block for everything else (including secure routing).
+- Master key: 1 key, but one capture breaks everything.
+- Pairwise: resilient, but $N-1$ keys per node; the captured node's keys work everywhere.
+- TTP: good control, but multi-hop energy cost and disconnection.
+- PKI: good resilience and authentication, but ECDSA verify ≈ 2.5 s, 18 KB ROM / 1.5 KB RAM; hard revocation; HW cost.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-07", "wsn-08", "wsn-09", "wsn-50"]} />
+
+## SPINS: SNEP and µTESLA
+
+The "first revolutionary protocols" for sensor networks were **SPINS** (*Security Protocols for Sensor Networks*, Perrig et al., 2002). SPINS has two parts: **SNEP** for two-party communication and **µTESLA** for authenticated broadcast. Both use **only symmetric cryptography**, because that is what motes can afford.
+
+### SNEP
+
+**SNEP** (*Secure Network Encryption Protocol*) provides:
+
+- **data confidentiality** (encryption);
+- **two-party data authentication** (MAC);
+- **data integrity** (MAC);
+- **data freshness** through message ordering (counters);
+- **low overhead:** the MAC is only **8 bytes**.
+
+**Setup.** Parties $A$ and $B$ share a master key $X_{AB} = X_{BA}$ and **two counters** $C_A$, $C_B$, one for each direction. Using a pseudorandom function $F$, they derive separate keys for each direction: encryption keys $K_{AB}$, $K_{BA}$ and MAC keys $K'_{AB}$, $K'_{BA}$. Separate keys per direction and per purpose follow the usual **key separation** principle.
+
+<Formula title="SNEP message">
+
+$$
+A \to B:\quad \{M\}_{\langle K_{AB},\, C_A\rangle},\ \ \mathrm{MAC}\big(K'_{AB},\ C_A \,\|\, \{M\}_{\langle K_{AB},\, C_A\rangle}\big)
+$$
+
+- $\{M\}_{\langle K_{AB}, C_A\rangle}$: $M$ encrypted under $K_{AB}$ with the counter $C_A$ (counter mode).
+- The MAC covers the counter **and** the ciphertext (encrypt-then-MAC).
+- The **counter is not transmitted**: both sides keep it as state. This saves radio bytes.
+- The counter changes with every message, so the same plaintext encrypts differently each time (semantic security). A replayed or reordered message fails the MAC check against the expected counter (freshness).
+
+</Formula>
+
+If messages are lost, the counters drift apart. They are **resynchronised by a Counter exchange protocol**.
+
+### µTESLA
+
+**µTESLA** (*micro Timed Efficient Stream Loss-tolerant Authentication*) provides **authenticated broadcast** using only symmetric primitives.
+
+The problem: a MAC with a shared key cannot authenticate a broadcast. Every receiver knows the key and could forge messages. Signatures would work but are too expensive. µTESLA creates the needed asymmetry **through time**. The sender MACs a message with a key that is still secret, and **discloses that key only later**. A receiver accepts the message only if it arrived **before** the key could have been disclosed.
+
+<Definition term="µTESLA">
+
+A broadcast authentication protocol from SPINS. The sender builds a **one-way key chain** with a public one-way function $F$: $K_{i-1} = F(K_i)$. Each time slot $i$ has its own key $K_i$. Messages sent in slot $i$ are MACed with $K_i$, and $K_i$ is **disclosed in a later slot**. It requires **loose time synchronisation**.
+
+</Definition>
+
+```mermaid
+flowchart RL
+  K4["K4"] -- F --> K3["K3"]
+  K3 -- F --> K2["K2"]
+  K2 -- F --> K1["K1"]
+  K1 -- F --> K0["K0 (commitment, preloaded)"]
+```
+
+How it works (as on the slide):
+
+1. At the start of the network's life, each node knows the **initial key $K_0$**, where $K_0 = F(K_1)$. $K_0$ is the commitment to the chain.
+2. Message $M_1$, received in the second time slot, is authenticated (MACed) by $K_1$. $K_1$ **will be disclosed in the next slot**.
+3. When $K_1$ is disclosed, the receiver checks $F(K_1) = K_0$. This proves $K_1$ belongs to the chain, because only the holder of the chain could know a preimage of $K_0$. The receiver then verifies the buffered MAC on $M_1$.
+4. Later keys are checked the same way against the last authentic key: $F(K_i) = K_{i-1}$, or by applying $F$ several times if some disclosures were lost. That makes the protocol **loss tolerant**.
+
+Why loose time synchronisation? The receiver must be sure the message arrived **before** its key was disclosed. Otherwise an attacker who saw the disclosed key could forge a message for that slot.
+
+The widget shows a toy key chain: set each disclosure to arrive, be lost or be forged, and read how the receiver checks it.
+
+<MuTeslaLab />
+
+<Compare title="SNEP vs µTESLA" left="SNEP" right="µTESLA" rows={[
+  ["Purpose", "Two-party secure channel", "Authenticated **broadcast**"],
+  ["Keys", "Shared master key $X_{AB}$ and derived per-direction encryption/MAC keys", "One-way key chain $K_{i-1}=F(K_i)$, keys disclosed later"],
+  ["Provides", "Confidentiality, authentication, integrity, freshness (counters)", "Source authentication of broadcasts"],
+  ["Special requirement", "Counter synchronisation (Counter exchange protocol)", "Loose time synchronisation; delayed verification (buffering)"],
+]} />
+
+<KeyPoints>
+
+- SPINS = SNEP + µTESLA, **symmetric crypto only**.
+- SNEP: shared $X_{AB}$, two counters, per-direction keys derived by PRF $F$; message = encrypted $M$ under $(K_{AB}, C_A)$ + MAC with $K'_{AB}$ over $C_A \| \{M\}$; 8-byte MAC; counters not sent; resync by Counter exchange protocol.
+- µTESLA: one-way key chain, keys disclosed one slot later, $K_0 = F(K_1)$ known initially, **loose time sync** required.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-10", "wsn-11", "wsn-12"]} />
+
+## Probabilistic key pre-distribution
+
+### From pairwise to probabilistic sharing
+
+Full pairwise keys need $N-1$ keys per node. But a node only ever talks to its **5–20 radio neighbours**. And the network **stays connected** even if each node can securely talk to only **half or fewer** of its neighbours, because messages can route around missing links.
+
+**Simple probabilistic pairwise sharing.** Store the pairwise keys for only a **random fraction** of the other nodes. This cuts the memory needed for keys by a **factor of 2 or 3**. That is still too much for networks of more than ~1000 nodes.
+
+### The Eschenauer–Gligor scheme
+
+**Eschenauer & Gligor (2002)**, the **EG scheme**, is an elegant idea with low memory requirements, based on the **birthday paradox**. Two random subsets of a large set overlap with surprisingly high probability.
+
+<Definition term="Random key pre-distribution (Eschenauer–Gligor)">
+
+Before deployment, a large **key pool** of $P$ random keys (with identifiers) is generated. For every node:
+
+1. randomly select $k$ keys from the pool (the node's **key ring**);
+2. **return the selected keys to the pool**;
+3. proceed with the next node.
+
+After deployment, during **neighbour discovery**: neighbours establish radio contact, iterate over their key rings to find **shared key(s)** (by comparing key identifiers), and if they find one by chance, they use it to establish a **secure link**.
+
+</Definition>
+
+Because keys are returned to the pool, different nodes can hold the same key. That is exactly what makes sharing possible. Not every pair of neighbours will share a key. The parameters ($P$, $k$) are chosen so that the probability of sharing is **high enough to keep the network connected**. Neighbours without a shared key can set up a key through a path of secure links.
+
+### Probability of sharing a key
+
+<Formula title="Key-sharing probability in the EG scheme">
+
+Two nodes each hold $k$ distinct keys drawn uniformly from a pool of $P$ keys. Fix the first node's ring. The second ring shares **no** key with it if all its $k$ keys come from the other $P-k$ keys:
+
+$$
+\Pr[\text{no shared key}] = \frac{\binom{P-k}{k}}{\binom{P}{k}}, \qquad
+p_{\text{share}} = 1 - \frac{\binom{P-k}{k}}{\binom{P}{k}}
+$$
+
+A handy approximation for $k \ll P$ (birthday-style):
+
+$$
+p_{\text{share}} \approx 1 - e^{-k^2/P}
+$$
+
+The expected number of shared keys is $k \cdot \frac{k}{P} = k^2/P$.
+
+</Formula>
+
+The widget evaluates both formulas for any pool size and key ring, and deploys random neighbour pairs to check them.
+
+<KeyPoolLab />
+
+<Callout type="example" title="Worked example: the lecture's numbers">
+
+Ring $k = 100$ keys, pool $P = 10\,000$.
+
+- Exact: $1 - \binom{9900}{100}/\binom{10000}{100} \approx 0.636$.
+- Approximation: $1 - e^{-100^2/10\,000} = 1 - e^{-1} \approx 0.632$.
+- Expected number of shared keys: $100^2 / 10\,000 = 1$.
+
+The slide rounds this to "**60 % probability that at least one key is shared**". Each node stores only 100 keys, not $N-1$, whatever the network size.
+
+More values (exact formula):
+
+| Pool $P$ | Ring $k$ | $p_{\text{share}}$ |
+|---|---|---|
+| 1 000 | 20 | 0.335 |
+| 1 000 | 30 | 0.605 |
+| 10 000 | 50 | 0.222 |
+| 10 000 | 75 | 0.433 |
+| 10 000 | 100 | 0.636 |
+| 10 000 | 150 | 0.898 |
+| 10 000 | 200 | 0.983 |
+
+Doubling the ring (or halving the pool) has a big effect, because the exponent grows with $k^2/P$.
+
+</Callout>
+
+### How it fails under node capture
+
+<Formula title="Fraction of other links compromised after capturing x nodes">
+
+A link between two **uncaptured** nodes uses some pool key $K$. A captured ring contains $K$ with probability $k/P$. After $x$ random captures:
+
+$$
+\Pr[\text{link compromised}] = 1 - \left(1 - \frac{k}{P}\right)^{x}
+$$
+
+With $k=100$, $P=10\,000$: $x = 10$ gives $1 - 0.99^{10} \approx 9.6\,\%$; $x = 50$ gives ≈ 39.5 %; $x = 100$ gives ≈ 63.4 %.
+
+</Formula>
+
+This is the key weakness the lecture stresses: **keys from uncaptured nodes are compromised as well**. The attacker who captures a node learns its $k$ pool keys. Those same keys are used on links between **other, uncaptured** nodes, which are now readable too. This is unlike full pairwise keys, where only the captured node's links fall. Still, the scheme is a **good trade-off between memory and security**: little memory, and security degrades gradually rather than collapsing like the master key.
+
+<Compare title="Full pairwise keys vs EG random pre-distribution" left="Full pairwise keys" right="EG random pre-distribution" rows={[
+  ["Keys per node", "$N-1$", "$k$ (e.g. 100), independent of $N$"],
+  ["Every neighbour pair has a key?", "Yes", "Only with probability $p_{\\text{share}}$ (e.g. ≈ 0.6)"],
+  ["Effect of capturing a node", "Only its own links compromised", "Also links between **uncaptured** nodes that use the same pool keys"],
+  ["Scalability", "Poor ($10^3$–$10^5$ keys)", "Good"],
+]} />
+
+<Deep title="q-composite variant (beyond the slides)">
+
+The lecture's optimisation slides list "**number of keys required for link establishment**" ("min shared keys") as a parameter of the EG scheme. This is the idea of the **q-composite** scheme (Chan, Perrig, Song, 2003). Two neighbours establish a link only if they share **at least $q$** keys, and they derive the link key from **all** the shared keys (e.g. by hashing them together). The attacker must then know all of these keys, which makes small-scale capture less damaging. The price is a lower probability of establishing a link for the same ring size. For $P = 10\,000$, $k = 100$: $\Pr[\ge 2 \text{ shared}] \approx 0.264$, compared with $0.636$ for $\ge 1$. So larger rings or a smaller pool are needed.
+
+</Deep>
+
+<KeyPoints>
+
+- Nodes have only 5–20 neighbours, and connectivity survives with ½ or fewer secure links, so we do not need a key with everyone.
+- Simple probabilistic pairwise sharing saves only a factor of 2–3: not enough beyond ~1000 nodes.
+- EG (2002): random key ring of $k$ keys from a pool of $P$ (returned to the pool after each node); neighbours look for a shared key at discovery.
+- $p_{\text{share}} = 1 - \binom{P-k}{k}/\binom{P}{k} \approx 1 - e^{-k^2/P}$; for 100 of 10 000 keys ≈ 0.63 (slide: "60 %").
+- Weakness: capture also compromises links of **uncaptured** nodes; fraction ≈ $1-(1-k/P)^x$. Good memory/security trade-off.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-13", "wsn-14", "wsn-15", "wsn-16"]} />
+
+## Key Infection
+
+**Key Infection** [ACP04] takes the opposite approach: **store no keys at all before deployment**. Instead it relies on the **weaker attacker model**. The attacker is **not able to eavesdrop on the whole network** during the short period after deployment.
+
+<Definition term="Key Infection">
+
+A link key establishment method for WSNs. Right after deployment, each node generates a random key and **sends it in plaintext** to its neighbour ("contact"). The method is secure against an attacker who monitors only a **fraction** of the links during this short initial phase. Links that the attacker overheard are compromised. All others are secure. Proposed in [ACP04] (Anderson, Chan, Perrig: "Key Infection: Smart Trust for Smart Dust", 2004) and analysed further in [CS05].
+
+</Definition>
+
+The slide's illustration is called **whispering**. Node $A$ transmits the key with the **minimum radio power** needed to reach $B$. An eavesdropping device farther away than $B$ (outside $A$'s reduced range) cannot hear the key. This cuts the number of compromised links even further.
+
+Why is this sensible? Nothing is pre-loaded, so **node capture before key setup reveals nothing**. Each link key is unique to the link, so capturing a node later compromises only its own links, as with pairwise keys. The weak point is the links that **were** overheard. **Secrecy amplification** (next section) was designed to repair them.
+
+<Compare title="Random key pre-distribution vs Key Infection" left="EG random pre-distribution" right="Key Infection" rows={[
+  ["Keys stored before deployment", "Key ring of $k$ pool keys", "None"],
+  ["How link keys arise", "Shared pool key found at neighbour discovery", "Random key sent **in plaintext** to neighbour"],
+  ["Attacker it resists", "Strong eavesdropper; degrades with node capture", "Only the **weaker** model: partial eavesdropping shortly after deployment"],
+  ["What gets compromised", "Links that use pool keys from captured rings (also between uncaptured nodes)", "Links overheard during key exchange; links of captured nodes"],
+  ["Repair", "Secrecy amplification", "Secrecy amplification"],
+]} />
+
+<KeyPoints>
+
+- Key Infection: **plaintext key exchange** between neighbours right after deployment.
+- Secure only under the **weaker attacker model**: partial eavesdropping for a short time.
+- Whispering: transmit with minimal power so distant eavesdroppers miss the key.
+- Compromised (overheard) links are later fixed by **secrecy amplification**.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-17", "wsn-18", "wsn-19"]} />
+
+## Secrecy amplification
+
+### The idea
+
+After key setup (by Key Infection, by EG pre-distribution, or any other way), **some link keys are known to the attacker**. They were eavesdropped or they come from captured nodes. **We do not know which ones.** Secrecy amplification is an **additional protocol run on top of the already established keys**. It tries to make as many links as possible secure again.
+
+<Definition term="Secrecy amplification (SA)">
+
+A protocol executed on top of already established link keys in a partially compromised network. It **transports a fresh key value over a different (hopefully secure) path** of neighbours, and **combines the old link key with the new value** to form the new link key. A compromised link becomes secure if the attacker does not know the fresh value, i.e. if the transport path was secure. It works **without knowing which links are compromised**. Its success depends on the **compromise pattern**.
+
+</Definition>
+
+The combining step is essential. The protocol must run blindly: we do not know which links or paths are compromised. So the new key is derived from **both** the old key $K_{AB}$ and the fresh nonce $N$, for example $K'_{AB} = H(K_{AB} \,\|\, N)$. The attacker learns $K'_{AB}$ only if they know **both** inputs. So amplification can never make a secure link insecure. A link that was already secure stays secure, and a compromised link becomes secure whenever the transport path was secure.
+
+### The basic situation
+
+The lecture describes four steps:
+
+1. Nodes are **deployed**.
+2. **Basic link keys are established.** Some of them (unknown to us) are compromised, e.g. eavesdropped during Key Infection, or will be compromised in the future, e.g. by node capture in probabilistic pre-distribution.
+3. The **secrecy amplification protocol is executed**:
+   - fresh link keys are transported over secure paths;
+   - the amplified link keys are then used for link communication;
+   - some compromised links are **immediately secured**;
+   - it gives **preventive strengthening** against future compromise;
+   - it can be used with **different underlying key establishment** schemes.
+4. **Normal network operation** begins.
+
+### PUSH protocol
+
+<Definition term="PUSH secrecy amplification">
+
+Published with Key Infection [ACP04]. Node $A$, **one end of the link** $A$–$B$, generates a fresh random nonce $N$ and **pushes** it to $B$ through a common neighbour $C$. The nonce travels encrypted under the link keys $K_{AC}$ and $K_{CB}$. Then $A$ and $B$ update their key with $N$.
+
+</Definition>
+
+```mermaid
+sequenceDiagram
+  participant A as A (initiator)
+  participant C as C (intermediate)
+  participant B as B
+  Note over A: generate fresh nonce N
+  A->>C: E_KAC(N)
+  C->>B: E_KCB(N)
+  Note over A,B: K'AB = H(KAB, N)
+```
+
+### PULL protocol
+
+<Definition term="PULL secrecy amplification">
+
+Proposed in [CS05]. The **intermediate node** $C$ initiates. $C$ generates the fresh nonce $N$ and sends it to **both** ends: to $A$ under $K_{CA}$ and to $B$ under $K_{CB}$. $A$ and $B$ then combine $N$ with their old key $K_{AB}$.
+
+</Definition>
+
+```mermaid
+sequenceDiagram
+  participant A as A
+  participant C as C (initiator)
+  participant B as B
+  Note over C: generate fresh nonce N
+  C->>A: E_KCA(N)
+  C->>B: E_KCB(N)
+  Note over A,B: K'AB = H(KAB, N)
+```
+
+<Compare title="PUSH vs PULL secrecy amplification" left="PUSH [ACP04]" right="PULL [CS05]" rows={[
+  ["Who generates $N$", "$A$, an **end node** of the amplified link", "$C$, the **intermediate** neighbour"],
+  ["Messages", "$A \\to C$: $K_{AC}(N)$, then $C \\to B$: $K_{CB}(N)$", "$C \\to A$: $K_{CA}(N)$ and $C \\to B$: $K_{CB}(N)$"],
+  ["Links that must be secure", "$A$–$C$ and $C$–$B$", "$C$–$A$ and $C$–$B$"],
+  ["Result", "$K'_{AB}$ from $K_{AB}$ and $N$", "$K'_{AB}$ from $K_{AB}$ and $N$"],
+  ["Lecture graphs", "Random compromise: same as PULL", "Key Infection compromise: better than PUSH"],
+]} />
+
+### Multi-hop and multi-path versions
+
+The basic protocols use one intermediate node (a triangle $A$–$C$–$B$). **Multi-hop** versions send $N$ along a longer path, e.g. $A \to C \to D \to B$, re-encrypted under each hop's link key. A path is secure only if **every** link on it is secure. **Multi-path** versions send different nonces along several paths and combine them all with the old key. The attacker must then compromise the old key **and every** path. More neighbours, longer paths and repeated runs secure more links, but cost more messages and energy.
+
+```mermaid
+flowchart LR
+  A((A)) -- "K_AC(N1)" --> C((C))
+  C -- "K_CB(N1)" --> B((B))
+  A -- "K_AD(N2)" --> D((D))
+  D -- "K_DE(N2)" --> E((E))
+  E -- "K_EB(N2)" --> B
+  A -. "old K_AB" .- B
+```
+
+Here the new key is $H(K_{AB} \,\|\, N_1 \,\|\, N_2)$. It is secure if the old key **or** path $A$–$C$–$B$ **or** path $A$–$D$–$E$–$B$ is secure.
+
+### How well it works (numbers)
+
+The lecture's graph "Random compromise pattern" plots the fraction of secure links **after** SA against the fraction **before**. The diagonal means no amplification. The highlighted points use the best (evolved, nodes-oriented) protocol:
+
+- **before SA 40 % secure → after SA 82 % secure;**
+- **before SA 60 % secure → after SA 97 % secure.**
+
+At 40 % initially secure links, the same graph gives roughly 0.71 for PULL/PUSH 1×, 0.62 for the evolved group-oriented protocol run once, and 0.76 for group-oriented run twice. Under the **random** compromise pattern, PUSH and PULL perform the same, and "mutual whisper" gives no gain over no amplification.
+
+Under the **Key Infection compromise pattern** (the slide "Success rate of evolved protocols"), at 40 % initially secure links: the evolved nodes-oriented protocol reaches ≈ 0.80, PULL ≈ 0.76, the evolved group-oriented protocol ≈ 0.72, PUSH ≈ 0.68, and mutual whispering alone ≈ 0.52. The ranking of the protocols therefore **depends on the compromise pattern**.
+
+### Main advantages
+
+The lecture lists five advantages of secrecy amplification:
+
+1. It is a **preventive measure**: no detection or reaction is needed.
+2. It can work in a (partially) **compromised environment**.
+3. It works with **different underlying (pre-)distributions** (Key Infection, EG, …).
+4. It introduces secrets (keys) **usable only locally**. A fresh $N$ is known only to the few nodes involved, so a captured node's amplified keys do not help elsewhere. Compare this with EG pool keys, which work everywhere.
+5. It can be (automatically) **parameterised and optimised**.
+
+<Callout type="exam" title="Exam: define secrecy amplification (named example in the exam description)">
+
+A model answer for about 3 points:
+
+"Secrecy amplification is a protocol run **on top of already established link keys** in a **partially compromised** WSN. A fresh key value (nonce) is **sent over a different path of neighbours** (e.g. PUSH: $A \to C \to B$ under $K_{AC}$, $K_{CB}$) and **combined with the old link key**, e.g. $K'_{AB} = H(K_{AB}\|N)$. A compromised link becomes secure if the transport path was secure. It works without knowing which links are compromised."
+
+Typical follow-up: *why combine old and new keys?* Because we do not know which links are compromised. Combining ensures an already secure link never becomes insecure, since the attacker would need both inputs.
+
+</Callout>
+
+<KeyPoints>
+
+- SA = extra protocol over existing link keys; it **secures previously compromised links** by sending a fresh key value over a secure path.
+- Old and new values are **combined**, so it can run without knowledge of compromise and never weakens a link.
+- PUSH: end node $A$ sends $N$ via $C$. PULL: middle node $C$ sends $N$ to both $A$ and $B$. Multi-hop and multi-path versions exist.
+- Numbers: 40 % → 82 %, 60 % → 97 % secure links (random compromise, best evolved protocol).
+- Advantages: preventive, works under partial compromise, independent of pre-distribution, local secrets, optimisable.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-20", "wsn-21", "wsn-22", "wsn-23"]} />
+
+## Optimising protocols by evolution
+
+**Protocol parameterisation is important to keep both security and resource use under control.** More amplification secures more links, but every message costs energy.
+
+### What can be optimised
+
+- **EG scheme:** key pool size and sharing probability; the number of keys stored (ring size); the **number of keys required for link establishment** (minimum shared keys).
+- **Secrecy amplification:** the **number of neighbours involved**; the **sequence of sub-protocols**; the **number of repeats**.
+
+**Selecting the optimal protocol for every network scenario by hand is time-consuming and requires expertise.** The answer is to automate the search.
+
+### Evolutionary algorithms
+
+The lecture recalls Charles Darwin, *On the Origin of Species* (1859). Evolution needs four things:
+
+- **elementary units:** genes;
+- **reproduction:** copying itself with reasonable quality;
+- **mutation:** new information can be introduced;
+- **natural selection:** a "better" specimen has more offspring, so its genes become more common in the next generation.
+
+<Definition term="Evolutionary algorithm (EA)">
+
+A "clever" search for the maximum of a function. Each candidate solution is **encoded as a bit stream** (genes). An **algorithmic fitness function** evaluates each candidate. The next generation is created by crossover and mutation from the candidates with the **best fitness**.
+
+</Definition>
+
+### The optimisation loop
+
+```mermaid
+flowchart LR
+  G["Protocol generator: SA parents, crossover and mutation"] --> O["SA offspring protocols"]
+  O --> S["Network simulator (TOSSIM, OMNeT++)"]
+  P["Pre-distribution parameters: pool size, ring size, min shared keys"] --> S
+  S --> Q["Fitness: % secure links"]
+  Q --> G
+```
+
+Candidate SA protocols are encoded as genomes. Offspring are created from two parents by crossover (cut and swap) and mutation. Each offspring is run in a **network simulator** (TOSSIM, OMNeT++, …) with the given pre-distribution parameters. The resulting **% of secure links** is the fitness, which feeds back into the selection of the next parents. The evolved protocols ("EA nodes-oriented", "EA group-oriented") are the ones that beat PUSH and PULL in the graphs above.
+
+### Security vs cost
+
+The "Protocol comparison" slide plots **total messages per node** against the **number of amplification runs** (1–5) for four protocol designs:
+
+| Protocol | ≈ messages/node, 1 run | ≈ messages/node, 5 runs |
+|---|---|---|
+| NO_BEST (nodes-oriented) | ~200 | ~1030 |
+| GO_BEST (group-oriented) | ~155 | ~780 |
+| HP_BEST | ~70 | ~365 |
+| HP_FINAL | ~30 | ~145 |
+
+Cost grows roughly **linearly** with the number of amplification runs. Different designs differ in cost by almost an order of magnitude, even when they reach a similar fraction of secure links. So the protocol must be chosen with both **security and energy** in mind. (The slides do not expand the abbreviations. NO and GO match the "nodes-oriented" and "group-oriented" evolved protocols in the earlier graphs. HP is not explained on the slides; it only matters here as the cheapest design.)
+
+<KeyPoints>
+
+- What to optimise: EG pool/ring size, min shared keys; SA neighbours, sub-protocol sequence, repeats.
+- EA: genes = bit-stream encoding, reproduction, mutation, selection by fitness.
+- Loop: protocol generator, then network simulator (TOSSIM, OMNeT++), then fitness = % secure links.
+- Messages per node grow linearly with the number of amplifications; the cheapest design (HP_FINAL) needs ~30 messages per run vs ~200 for NO_BEST.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-24", "wsn-25"]} />
+
+## Privacy vs intrusion detection
+
+### Two contradicting goals
+
+<Definition term="Intrusion detection system (IDS) in WSN">
+
+A monitoring mechanism that detects attacks (e.g. dropped, modified or injected packets, or a node sending too much) by **linking various observed events together**. In the lecture, the IDS is **one instance running on each sensor node**, watching its neighbours.
+
+</Definition>
+
+<Definition term="Privacy mechanism (anti-traffic-analysis)">
+
+A set of protocols that hides **who communicates with whom, when and from where**. Examples: pseudonyms instead of identities, hop-by-hop re-encryption, constant-rate dummy traffic. It protects against **traffic analysis**: inferring information from communication patterns even when content is encrypted.
+
+</Definition>
+
+The aims are **contradictory**. An IDS works by **linking events**, and a privacy mechanism works by **hiding these links**. The research questions in the lecture: what problems occur when both are used, and how can both be used together?
+
+### Example: pseudonyms
+
+- Packets are **re-encrypted hop by hop**, so the same packet looks different on each hop.
+- Identities in packets are **replaced with pseudonyms**.
+- $X$ generates a **new pseudonym** for every new packet it sends to $Y$.
+- **Assumption:** $X$ and $Y$ share a pairwise key $K_m$.
+- **For every new packet:** $X$ and $Y$ derive a new session key $K_s$ from $K_m$, and the pseudonym is
+
+$$
+\text{pseudonym} = E_{K_s}(\text{packet\_sequence\_number}).
+$$
+
+Only $X$ and $Y$ can compute or recognise the pseudonyms. To everyone else, consecutive packets look unrelated.
+
+**Problems for the IDS.** An IDS node $A$ that hears both $X$ and $Y$:
+
+- **cannot deduce that the packets were sent by $X$ and addressed to $Y$;**
+- cannot determine that $X$ **sends too many packets** (flooding);
+- cannot decide whether the packets were **forwarded by $Y$** or not (dropping);
+- **does not know whether to monitor $Y$** at all.
+
+### The IDS can hurt privacy
+
+- **The IDS may decrease the anonymity set.** It excludes potentially compromised nodes, so fewer nodes remain as candidate senders. The **anonymity set** is the set of subjects among which the real sender or receiver cannot be distinguished. Smaller means less privacy.
+- **IDS traffic may leak information:** node identities and relations between nodes (e.g. alerts saying "node 17 drops packets from node 12"). So **the privacy mechanism has to protect IDS traffic as well.**
+
+### Case study: periodic collection
+
+<Definition term="Periodic collection [MLW07]">
+
+A location-privacy mechanism (Mehta, Liu, Wright, 2007). It provides **event source unobservability against a global eavesdropper**. **Every node sends packets at a constant rate**, one packet per time interval. **If there is no real packet to send, a dummy packet is created.** All packets are **encrypted hop by hop**, so real and dummy packets look the same.
+
+</Definition>
+
+**Unobservability** here means that the global eavesdropper cannot tell **whether or where an event happened**. A node near a detected animal sends exactly as much as every other node, so traffic volume reveals nothing.
+
+- **Problems:** the IDS is **in a similar position to the attacker**. It cannot tell real packets from dummies or see contents, so packet **drop, modification and injection are undetectable**.
+- **Benefits:** the expected traffic is perfectly regular. The IDS can **detect dead or malfunctioning nodes** (a missing periodic packet) and **detect jamming**.
+
+<Compare title="Periodic collection from the IDS point of view" left="Problems" right="Benefits" rows={[
+  ["Why", "IDS sees the same as the attacker: encrypted, constant-rate traffic", "Traffic is perfectly predictable (one packet per interval)"],
+  ["Consequence", "Undetectable packet **drop, modification, injection**", "Detects **dead/malfunctioning nodes** and **jamming**"],
+]} />
+
+### A protocol for both: neighbourhood watch
+
+The goal is to detect **packet modification and packet drop** while keeping privacy. The idea:
+
+- **Every node runs a simple IDS.** It **monitors its children and parents** (the next and previous hop on the route to the base station) and **is monitored by them**.
+- This works thanks to the **broadcast nature of the wireless medium**: a packet sent by $Y$ to $Z$ is **overheard** by $Y$'s parent $Z$ and also by $Y$'s child $X$.
+- The protocol **can be based on SNEP** and gives the message **confidentiality (with semantic security), integrity, authenticity and weak freshness**.
+- Neighbours $X$, $Y$ share pairwise keys $K_{XY}$ (encryption) and $K'_{XY}$ (MAC) and a counter $C_{XY}$.
+
+<Formula title="Packet format on route X → Y → Z">
+
+$$
+P_{XY} = E_{K_{XY},\,C_{XY}}(N_X \,\|\, M),\ \ \mathrm{MAC}_{N_X}(M)
+$$
+
+$$
+N_Y = \mathrm{MAC}_{K'_{XY}}(C_{XY} \,\|\, N_X)
+$$
+
+$$
+P_{YZ} = E_{K_{YZ},\,C_{YZ}}(N_Y \,\|\, M),\ \ \mathrm{MAC}_{N_Y}(M)
+$$
+
+The value $N$ is a per-hop secret that serves as the MAC key for the payload $M$. The next hop's value $N_Y$ is derived from $X$'s value $N_X$ with the key $K'_{XY}$ shared by $X$ and $Y$. Each hop re-encrypts with a fresh counter, so packets on consecutive hops look unrelated to outsiders (privacy).
+
+</Formula>
+
+```mermaid
+sequenceDiagram
+  participant X
+  participant Y
+  participant Z
+  X->>Y: P_XY = E(N_X, M), MAC_NX(M)
+  Note over X: X precomputes N_Y from K'XY, C_XY, N_X
+  Y->>Z: P_YZ = E(N_Y, M), MAC_NY(M)
+  Note over X: X overhears P_YZ and checks MAC_NY(M)
+  Note over Z: Z decrypts, gets N_Y and M, verifies MAC
+```
+
+The **neighbourhood watch** checks:
+
+- **Node drop watch:** $X$ can **calculate $N_Y$ in advance**, because it knows $K'_{XY}$, $C_{XY}$ and $N_X$, and it knows $M$. So $X$ knows exactly what the tag $\mathrm{MAC}_{N_Y}(M)$ in the forwarded packet $P_{YZ}$ must be. If $X$ does not overhear a packet with this tag from $Y$, then $Y$ **dropped** the packet. Outsiders cannot link $P_{XY}$ and $P_{YZ}$.
+- **Modification watch:** $Z$ is **only able to compute the MAC once it decrypts $P_{YZ}$**, which gives it $N_Y$ and $M$. If $Y$ modified $M$, the MAC check at $Z$ fails. If $Y$ also changed the tag to match a modified $M$, then $X$ sees a tag different from the one it precomputed.
+- **Transitive watch:** the same chain continues along the route ($N_Z$ derived from $N_Y$, …), so monitoring extends across hops. The slide only names it.
+
+<KeyPoints>
+
+- IDS links events; privacy hides links. These are **contradictory aims**.
+- Pseudonym scheme: per-packet $K_s$ from $K_m$; pseudonym $= E_{K_s}(\text{seq. no.})$; hop-by-hop re-encryption. The IDS cannot tell sender/receiver, flooding, or forwarding.
+- The IDS can **shrink the anonymity set** and its traffic can **leak identities and relations**, so it needs protection too.
+- Periodic collection [MLW07]: constant rate + dummies + hop-by-hop encryption gives source unobservability against a global eavesdropper. Drop/modify/inject become undetectable, but dead nodes and jamming are detectable.
+- Neighbourhood watch: $N_Y = \mathrm{MAC}_{K'_{XY}}(C_{XY}\|N_X)$, payload MACed with $N$. Drop watch by $X$ (precomputes $N_Y$); modification watch by $Z$ (after decrypting).
+
+</KeyPoints>
+
+<Quiz ids={["wsn-26", "wsn-27", "wsn-28", "wsn-29"]} />
+
+## Conclusions of the lecture
+
+- **Novel approaches are needed for WSNs**, because of the specific environment and platform limitations.
+- **Security is always a trade-off** between the resources spent and the value of the resources protected. The lecture warns that the **lack of real deployments** leads to unrealistic expectations and often to false challenges.
+- **Protocols should tolerate partial compromise**: some nodes will be captured, and some links will be overheard.
+- WSN seems to be an environment where a **probabilistic approach to security** fits better. Examples: EG pre-distribution, Key Infection, secrecy amplification.
+- **Automated approaches are welcome** because of the diversity of usage scenarios: network topology, hardware characteristics, compromise pattern.
+
+<KeyPoints>
+
+- Trade-off security vs resources; tolerate partial compromise; probabilistic security; automate protocol design.
+
+</KeyPoints>
+
+<Quiz ids={["wsn-30", "wsn-31"]} />
+
+## Exam cheat sheet
+
+**WSN facts.** $10^2$–$10^6$ nodes plus a few base stations. 8-bit CPU, ~1 kB RAM, ~$10^2$ kB flash (or 32-bit, 256 kB SRAM, 32 MB flash). Battery, short-range radio. ~\$10–100 per node (target \$1). Random deployment, **neighbours unknown in advance**, multi-hop, local aggregation, flat or hierarchical, application dependent. Each node has 5–20 neighbours.
+
+**Differences from classic networks.** (1) Battery: communication and computation are expensive (lifetime: days for personal networks, years for monitoring networks). (2) **Node capture with extraction of all keys**; nodes are not tamper resistant because of cost. Tamper-resistant HW: SLE4428 ~\$1, SLE66/88 \$10–30, and breakable anyway. (3) Temporary links, disconnected network (by design or by necessity, e.g. SWIM whales).
+
+**Attacker models.**
+
+| Model | Communication | Nodes |
+|---|---|---|
+| Classic (Needham–Schroeder 1978) | eavesdrop, modify, replay, inject **all** | internals safe |
+| Strong (WSN) | all | **captured, all keys extracted** |
+| Weaker (Key Infection) | only a **fraction** of links, **shortly after deployment**, then strong | fraction captured; pre-distribution site trusted |
+| Global passive eavesdropper (privacy) | hears **everything**, traffic analysis | – |
+
+**Why classic key setup fails.**
+
+| Scheme | + | − |
+|---|---|---|
+| Master key | 1 key | one capture breaks everything |
+| Pairwise | only captured node's links | $N-1$ keys ($10^3$–$10^5$); captured keys usable everywhere |
+| TTP / base station | control | multi-hop energy; disconnection |
+| PKI / asymmetric | capture affects only node; broadcast auth | ECDSA verify ≈ 2.5 s, 18 KB ROM, 1.5 KB RAM (8-bit, 4 KB RAM); hard revocation; HW cost |
+
+**SNEP.** Shared $X_{AB}$, counters $C_A, C_B$; PRF $F$ derives $K_{AB}, K_{BA}$ (encryption) and $K'_{AB}, K'_{BA}$ (MAC).
+$A\to B: \{M\}_{\langle K_{AB},C_A\rangle},\ \mathrm{MAC}(K'_{AB}, C_A\|\{M\}_{\langle K_{AB},C_A\rangle})$. Confidentiality, authentication, integrity, freshness (ordering), 8-byte MAC, counter not sent, Counter exchange protocol for resync.
+
+**µTESLA.** Authenticated **broadcast** with symmetric crypto. Key chain $K_{i-1}=F(K_i)$, $K_0=F(K_1)$ preloaded. Message in slot $i$ MACed with $K_i$, key disclosed in the next slot. Check $F(K_i)=K_{i-1}$. Needs **loose time sync**.
+
+**EG random pre-distribution (2002).** Pool $P$, ring $k$ per node (keys returned to the pool). Neighbours look for a shared key at discovery.
+$p_{\text{share}} = 1-\binom{P-k}{k}/\binom{P}{k} \approx 1-e^{-k^2/P}$. With $k=100$, $P=10^4$: 0.636 (slide: "60 %"); expected shared keys $k^2/P = 1$.
+Capture of $x$ nodes compromises a fraction $1-(1-k/P)^x$ of other links (10 captures: 9.6 %). **Uncaptured nodes' links are compromised too.** Good memory/security trade-off. Simple probabilistic pairwise sharing saves only a factor of 2–3.
+
+**Key Infection [ACP04].** No pre-loaded keys. Plaintext key sent to the neighbour right after deployment (whispering = minimal transmit power). Secure under the weaker model only. Overheard links are repaired by SA.
+
+**Secrecy amplification.** On top of existing keys. Send a fresh $N$ over a different path and combine: $K'_{AB}=H(K_{AB}\|N)$. Needs no knowledge of which links are compromised and never weakens a link. Success depends on the compromise pattern.
+- PUSH [ACP04]: $A \to C: K_{AC}(N)$, $C\to B: K_{CB}(N)$ (end node initiates).
+- PULL [CS05]: $C\to A: K_{CA}(N)$, $C\to B: K_{CB}(N)$ (middle node initiates).
+- Multi-hop/multi-path versions: longer paths, several nonces.
+- Numbers: **40 % → 82 %**, **60 % → 97 %** secure links (random compromise, best evolved protocol).
+- Advantages: preventive (no detection/reaction); works under partial compromise; works with any pre-distribution; local secrets; automatically optimisable.
+
+**Optimisation.** EG: pool size, ring size, min shared keys. SA: neighbours, sub-protocol sequence, repeats. EA: genes (bit stream), reproduction, mutation, selection by fitness. Simulator: TOSSIM / OMNeT++, fitness = % secure links. Messages per node grow linearly with the number of amplifications (1 run: NO_BEST ~200 vs HP_FINAL ~30).
+
+**Privacy vs IDS.** IDS links events, privacy hides links: contradictory.
+- Pseudonyms: $K_s$ from $K_m$ per packet, pseudonym $=E_{K_s}(\text{seq})$, hop-by-hop re-encryption. The IDS cannot see the sender/receiver, too many packets, or forwarding.
+- The IDS shrinks the anonymity set, and IDS traffic leaks identities and relations, so it must be protected.
+- Periodic collection [MLW07]: constant rate, dummies, hop-by-hop encryption, giving **source unobservability vs a global eavesdropper**. Drop/modify/inject become undetectable, but dead nodes and jamming are detectable.
+- Neighbourhood watch (SNEP-based): $P_{XY}=E_{K_{XY},C_{XY}}(N_X\|M),\ \mathrm{MAC}_{N_X}(M)$; $N_Y=\mathrm{MAC}_{K'_{XY}}(C_{XY}\|N_X)$. Drop watch: $X$ precomputes $N_Y$. Modification watch: $Z$ verifies after decrypting. Provides confidentiality (semantic security), integrity, authenticity, weak freshness.
+
+**Conclusions.** Security is a trade-off between cost and value; tolerate partial compromise; a probabilistic approach fits WSNs; automate protocol design.

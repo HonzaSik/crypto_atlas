@@ -1,0 +1,900 @@
+**Cryptanalysis** is the science of breaking cryptographic systems: recovering keys or plaintexts, or at least finding a property that should not exist. The lecture (L11, "Generic cryptanalytical attacks") focuses on attacks that work against *any* cipher or one-way function, without exploiting its inner structure: **exhaustive search**, **pre-computation**, **time–memory trade-offs** (Hellman tables, rainbow tables) and **meet-in-the-middle**. It then shows how knowing the internal structure gives better attacks: **linear** and **differential cryptanalysis** (briefly) and the **slide attack** (in detail).
+
+Why should a practitioner care? Generic attacks set the *ceiling* on security. A 56-bit key can never give more than 56 bits of security, whatever the cipher. Composing two ciphers does not double the security (meet-in-the-middle). A password hash without a salt can be inverted by a table that someone else computed years ago. Every security-level calculation on the exam starts from these generic attacks. The exam lists "**Security models – attacker capabilities and assumptions**" and "**Calculations – security levels, attack complexity**" as explicit question types. This chapter covers exactly those topics.
+
+<Callout type="note" title="Scope of this chapter">
+
+The exam topic list names lecture 11 "Cryptanalysis & side-channels". The L11 slides themselves contain only the generic attacks listed above. Side-channel attacks (timing, power analysis, SPA/DPA, fault attacks) are covered in the dedicated **Side channels** chapter. A few short items here are marked *beyond the slides*: attack goals, security level, related-key attacks and rough data formulas for linear/differential cryptanalysis. They give context and are standard textbook facts. Prefer the slides' framing at the exam.
+
+</Callout>
+
+## Measuring an attack
+
+Before you can compare attacks, you need a common unit. Cryptanalysts describe an attack by the resources it consumes and by what it achieves.
+
+### Kerckhoffs' principle
+
+<Definition term="Kerckhoffs' principle">
+
+A cryptosystem must remain secure even if **everything about it except the key** is public. The attacker is assumed to know the algorithm, its parameters and its implementation. Only the key is secret.
+
+</Definition>
+
+All attacks in this chapter assume Kerckhoffs' principle. The attacker knows the cipher $E$ and can compute $E_k(x)$ for any key $k$ they choose. This is what makes brute force, tables and meet-in-the-middle possible. The slide attack goes further and **explicitly requires** knowing the internal round structure. Security through obscurity (keeping the design secret) is not a valid defence: designs leak, and secret designs receive less public review.
+
+### Complexity measures
+
+<Definition term="Attack complexity">
+
+The resources an attack needs, usually as powers of two or in $O(\cdot)$ notation:
+- **Time complexity** $T$ – number of basic operations (typically cipher evaluations) in the *online* phase.
+- **Memory complexity** $M$ – storage needed (number of table entries).
+- **Data complexity** $D$ – number of plaintext/ciphertext pairs (or ciphertexts) the attacker must obtain.
+- **Pre-computation** $P$ – one-time offline work done before the target is known. It can be reused across many targets if it does not depend on target-specific data.
+
+</Definition>
+
+Throughout, $k$ is the key length in bits and $N = 2^k$ is the size of the key space (or, in general, of the search space). For a block cipher, $b$ is the block length in bits.
+
+<Callout type="tip" title="Adding complexities">
+
+When an attack has two sequential phases, the costs add: $2^{56} + 2^{56} = 2 \cdot 2^{56} = 2^{57}$. When one phase is repeated for every element of another, the costs multiply: $2^{56} \cdot 2^{56} = 2^{112}$. In $O(\cdot)$ notation constant factors vanish, so $2^{57} = O(2^{56})$.
+
+</Callout>
+
+### Security level
+
+<Definition term="Security level (bits of security)">
+
+A scheme offers **$n$-bit security** if the best known attack needs about $2^n$ operations. An ideal cipher with a $k$-bit key offers $k$-bit security, because exhaustive search costs $2^k$. *(Standard definition, beyond the slides.)*
+
+</Definition>
+
+Generic attacks give *upper bounds* on the security level:
+
+| Construction | Generic attack | Security level at most |
+|---|---|---|
+| Block cipher, $k$-bit key | exhaustive search | $k$ bits |
+| Double encryption, two $k$-bit keys | meet-in-the-middle | about $k+1$ bits, not $2k$ |
+| Hash with $n$-bit output, collisions | birthday attack | $n/2$ bits |
+| Slide attack on a $b$-bit block | birthday on slid pairs | data $2^{b/2}$ |
+
+Asymmetric schemes have structure that enables much faster attacks than brute force. RSA, for example, falls to factoring algorithms that are much faster than trying all keys. This is why RSA needs about 3072-bit moduli for roughly 128-bit security, while AES needs only a 128-bit key (NIST SP 800-57 mapping: RSA-2048 ≈ 112 bits, RSA-3072 ≈ 128 bits).
+
+### What the attacker wants
+
+*Beyond the slides*, a standard classification (Knudsen) orders attack goals from strongest to weakest:
+
+1. **Total break** – recover the key $k$.
+2. **Global deduction** – find an algorithm equivalent to $E_k$ or $D_k$ without learning $k$.
+3. **Instance (local) deduction** – decrypt a particular target ciphertext.
+4. **Information deduction** – learn some information about the key or plaintext.
+5. **Distinguishing** – tell the cipher apart from a random permutation with better than random-guess probability.
+
+A modern cipher is considered broken if *any* of these succeeds faster than generic attacks. All the attacks in L11 aim at **key recovery** (or, for one-way functions, preimage recovery).
+
+<KeyPoints>
+
+- Kerckhoffs: only the key is secret; the algorithm is public.
+- Attacks are measured by time $T$, memory $M$, data $D$ and pre-computation $P$.
+- Sequential phases add (2^56 + 2^56 = 2^57). Nested phases multiply (2^56 · 2^56 = 2^112).
+- $n$-bit security = best attack costs about $2^n$. Generic attacks bound it from above.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-14", "cryptanalysis-46", "cryptanalysis-47"]} />
+
+## Attack models
+
+An **attack model** states what the attacker can *see* and *do*. The models differ in the information available to the attacker. A stronger model gives the attacker more power. A cipher secure in a stronger model is also secure in every weaker one.
+
+<Definition term="Ciphertext-only attack (COA)">
+
+The attacker has **only ciphertexts**. To recognise success, they need some redundancy in the plaintext (e.g., English text or known file headers).
+
+</Definition>
+
+<Definition term="Known-plaintext attack (KPA)">
+
+The attacker has **ciphertexts together with the corresponding plaintexts**, but did not choose them. Example: standard protocol headers or a known file format.
+
+</Definition>
+
+<Definition term="Chosen-plaintext attack (CPA)">
+
+The attacker can **choose plaintexts and obtain the corresponding ciphertexts** (encryption oracle). In the **adaptive** variant, each choice may depend on the results of previous queries.
+
+</Definition>
+
+<Definition term="Chosen-ciphertext attack (CCA)">
+
+The attacker can **choose ciphertexts and obtain the corresponding plaintexts** (decryption oracle). In the **adaptive** variant, each choice may depend on the results of previous queries.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  A["Ciphertext-only"] --> B["Known plaintext"]
+  B --> C["Chosen plaintext"]
+  C --> D["Adaptive chosen plaintext"]
+  B --> E["Chosen ciphertext"]
+  E --> F["Adaptive chosen ciphertext"]
+```
+
+*Arrows point to a more powerful attacker.* Anything a ciphertext-only attacker can do, a known-plaintext attacker can do too, and so on.
+
+<Compare title="Known plaintext vs chosen plaintext" left="Known plaintext (KPA)" right="Chosen plaintext (CPA)" rows={[
+  ["Who picks the plaintext", "Not the attacker – it simply becomes known", "The attacker"],
+  ["Typical source", "Protocol headers, file formats, leaked messages", "Access to an encryption device or oracle"],
+  ["Lecture attacks using it", "Exhaustive search, MITM, linear cryptanalysis, slide attack", "Pre-computation, Hellman tables (block ciphers), differential cryptanalysis"],
+  ["Why the difference matters", "Pairs are random, so no fixed table can be prepared in advance", "A fixed plaintext allows reusable tables; structured pairs (fixed difference) become possible"],
+]} />
+
+<Compare title="Chosen plaintext vs chosen ciphertext" left="CPA" right="CCA" rows={[
+  ["Oracle", "Encryption: $P \\mapsto C$", "Decryption: $C \\mapsto P$"],
+  ["Adaptive variant", "Next query depends on previous answers", "Next query depends on previous answers"],
+  ["Real-world analogue", "Attacker makes a device encrypt messages they supply", "Attacker submits modified ciphertexts and observes the decryption (e.g., padding-oracle style)"],
+]} />
+
+<Deep title="Related-key attacks (beyond the slides)">
+
+In a **related-key attack**, the attacker may also obtain encryptions under keys that are related to the unknown key by a relation the attacker chooses or knows, for example $K' = K \oplus \Delta$. This model is stronger than CPA. It matters when keys are derived in related ways, e.g., from a counter. Do not confuse it with the slide attack: the slide attack uses a **single unknown key** for all pairs (the slides stress "All pairs must use the same key!").
+
+</Deep>
+
+<Callout type="exam" title="Typical exam question">
+
+"Which attack model does attack X require?" Answer with the *weakest* model that suffices and say why. Example: "Pre-computation needs **chosen plaintext**, because the table is built for one fixed plaintext and the attacker must obtain the encryption of exactly that plaintext under the target key." Exhaustive search works with **known plaintext**, and even **ciphertext only** if plaintexts have recognisable redundancy.
+
+</Callout>
+
+<KeyPoints>
+
+- COA ⊂ KPA ⊂ CPA ⊂ adaptive CPA, by attacker power. CCA and adaptive CCA give a decryption oracle.
+- Adaptive = the next query may depend on the previous answers.
+- Pre-computation, Hellman tables (on block ciphers) and differential cryptanalysis need CPA. Brute force, MITM, linear and slide attacks work with KPA.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-01", "cryptanalysis-15", "cryptanalysis-17", "cryptanalysis-04"]} />
+
+## Exhaustive (brute-force) search
+
+The simplest generic attack. Take a known plaintext–ciphertext pair $(P, C)$. Try every key $k$ and check whether $E_k(P) = C$. The slide example uses $P = \texttt{1234}$, $C = \texttt{a63d}$. Key `0000` gives `3e21` (no), key `0001` gives `1234`… and the first key whose output matches the ciphertext is reported.
+
+<Definition term="Exhaustive search (brute force)">
+
+Try all $2^k$ keys until one maps the known plaintext to the known ciphertext. It works against **any** cryptosystem.
+- Attack model: **known plaintext**, or even **ciphertext only** (if the correct plaintext is recognisable).
+- Memory: $O(1)$.
+- Time: $O(2^k)$ – worst case $2^k$, on average $2^{k-1}$ trials.
+
+</Definition>
+
+<Formula title="Brute-force time">
+
+$$ T_{\text{worst}} = 2^k, \qquad T_{\text{avg}} = 2^{k-1}, \qquad \text{seconds} = \frac{2^k}{\text{keys per second}} $$
+
+**Worked example (DES, $k=56$)** at $10^9$ keys/s: $2^{56} \approx 7.21 \cdot 10^{16}$ keys, so $7.21 \cdot 10^{7}$ s $\approx 834$ days $\approx 2.3$ years worst case. The average is half, about 417 days. With 1000 such machines in parallel, the worst case drops to about 20 hours. Brute force parallelises perfectly.
+
+**AES-128:** $2^{128} \approx 3.4 \cdot 10^{38}$ keys. Even at $10^{18}$ keys/s this takes about $10^{13}$ years.
+
+</Formula>
+
+<SecurityLevelLab />
+
+<Callout type="note" title="False positives">
+
+A cipher with a $b$-bit block and a $k$-bit key maps one plaintext to the given ciphertext under about $2^{k-b}$ wrong keys on average. If $k > b$, one pair is not enough to identify the key, so check each candidate on a second pair. For DES ($k=56$, $b=64$), one pair usually suffices.
+
+</Callout>
+
+### Making brute force cheaper
+
+Brute force can use **heuristics** that try likely keys first. The classic case is the **dictionary attack**: when the key is derived from a human-chosen password, try words from a dictionary and common variants instead of all $2^k$ keys. The slides' example is **WPA/WPA2**. The attacker captures the handshake once and then tests candidate passphrases offline.
+
+<EntropyCalculator />
+
+### Countermeasures (partial)
+
+- **Increase the key space** – each additional key bit doubles the work.
+- **Key stretching** – make each key derivation deliberately slow, e.g., iterate a hash many times. If deriving a key from a password costs $2^s$ hash operations, every guess becomes $2^s$ times more expensive. This effectively adds $s$ bits to the search. WPA2-PSK derives its key with PBKDF2 using 4096 iterations of HMAC-SHA1.
+
+These countermeasures are only *partial*: they raise the cost by a constant factor or a few bits, but they cannot help if the key or password space is tiny.
+
+<KeyPoints>
+
+- Brute force: KPA (or COA), memory $O(1)$, time $O(2^k)$, average $2^{k-1}$.
+- Works against every cipher. It sets the ceiling of $k$ bits of security.
+- Dictionary attacks shrink the search to likely passwords (WPA/WPA2).
+- Defences: larger key space, key stretching.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-02", "cryptanalysis-39", "cryptanalysis-50"]} />
+
+## Pre-computation attack
+
+Brute force repeats the whole search for every target. If the attacker expects to attack *many* keys, they can do the work once and store it.
+
+<Definition term="Pre-computation attack">
+
+Fix a plaintext $P_0$ (e.g., `0000`). Offline, compute $E_k(P_0)$ for **every** key $k$ and store the pairs $(E_k(P_0), k)$ in a table sorted by ciphertext. Online, obtain $C = E_{k^*}(P_0)$ for the unknown key $k^*$ and look $C$ up in the table to read off $k^*$.
+
+</Definition>
+
+The slide example: $P_0 = \texttt{0000}$, observed $C = \texttt{8631}$. The table row `8631` stores key `0002`, so the key is `0002`.
+
+Properties:
+- **Chosen-plaintext attack** – the attacker must obtain the encryption of *the specific* $P_0$ under the target key. Known random pairs are useless, because the table was built for $P_0$ only.
+- **Separate look-up table per cryptosystem** (and per chosen plaintext).
+- **Memory:** $O(2^k)$.
+- **Time:** $O(1)$ per look-up. In practice it depends on the storage used: a random read from a huge disk array is not free.
+- **Pre-computation time:** $O(2^k)$, but **performed only once**. After that, every new target key is found almost instantly.
+
+For DES the table holds $2^{56}$ entries. At 8 bytes each, that is $2^{59} \approx 5.8 \cdot 10^{17}$ bytes, roughly 576 PB. Feasible to compute, but expensive to store.
+
+Partial countermeasures:
+- **Increase the key space** – the table grows as $2^k$.
+- **Do not allow the chosen-plaintext model** – e.g., randomise what is encrypted (random IV, nonce, salt), so the attacker never sees $E_k(P_0)$ for a fixed $P_0$.
+
+<Compare title="Exhaustive search vs pre-computation" left="Exhaustive search" right="Pre-computation" rows={[
+  ["Attack model", "Known plaintext (or ciphertext only)", "Chosen plaintext (fixed $P_0$)"],
+  ["Memory", "$O(1)$", "$O(2^k)$"],
+  ["Online time", "$O(2^k)$", "$O(1)$ (one table look-up)"],
+  ["Pre-computation", "None", "$O(2^k)$, done once"],
+  ["Reuse", "Nothing reused – repeat for each target", "Table reused for every target with the same cryptosystem and $P_0$"],
+  ["Countermeasures", "Bigger key space, key stretching", "Bigger key space, disallow chosen plaintext"],
+]} />
+
+<KeyPoints>
+
+- Pre-computation: memory $2^k$, online time $O(1)$, one-time pre-computation $2^k$.
+- Needs **chosen plaintext**, and the table is tied to one cryptosystem and one plaintext.
+- Brute force and pre-computation are the two extremes of the time–memory trade-off.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-03", "cryptanalysis-22"]} />
+
+## Hellman tables
+
+Brute force needs no memory but a lot of time. Pre-computation needs no time but a lot of memory. **Martin Hellman (1980)** proposed a compromise: better time than exhaustive search, better memory than full pre-computation.
+
+<Definition term="Hellman table (time–memory trade-off)">
+
+A pre-computed structure for inverting a function. It stores only the **start-points and end-points of long chains** of repeated function evaluations, not every value. Features:
+- finds a **pre-image of an arbitrary one-way function** (block ciphers, hash functions, …);
+- makes **no requirement on the cryptosystem** used;
+- against **block ciphers**, it is a **chosen-plaintext attack**, because the function is $f(k) = E_k(P_0)$ for a fixed chosen $P_0$.
+
+</Definition>
+
+### Pre-computation phase
+
+**Idea:** split the giant pre-computation table into **chains** and save only the endpoints of each chain.
+
+A **ciphertext/key chain** is built like this:
+1. Start with a random key (the **start-point**), e.g., `a57d`.
+2. Encrypt the chosen fixed plaintext (e.g., all zeros) under it: `3e21`.
+3. Use that ciphertext as the next key and repeat: `3e21` gives `0193`, …, until the chain has length $t$.
+4. Save only the start-point and the **end-point** (`a57d`, `f821`). Build a table **sorted by end-points**.
+
+In formula form, with $f(k) = E_k(P_0)$:
+
+$$ SP = x_0 \xrightarrow{f} x_1 \xrightarrow{f} x_2 \xrightarrow{f} \cdots \xrightarrow{f} x_t = EP $$
+
+One stored pair "covers" $t$ keys, so memory shrinks by a factor of about $t$.
+
+```mermaid
+flowchart LR
+  S["SP a57d"] -->|"E(P0)"| A["3e21"]
+  A -->|"E(P0)"| B["0193"]
+  B -->|"..."| C["..."]
+  C -->|"E(P0)"| E["EP f821"]
+```
+
+When the ciphertext is longer than the key (DES: 64-bit block, 56-bit key), the ciphertext must be mapped into the key space before it is used as the next key. This is one job of the **reduction function** described below.
+
+### Online phase
+
+The attacker obtains $C = E_{k^*}(P_0)$ for the chosen fixed plaintext and the unknown key $k^*$:
+
+1. **Is $C$ an end-point in the table?** If not, use $C$ as a key, encrypt $P_0$ again and check the new ciphertext.
+2. **Repeat** until an end-point is found, or until the chain length $t$ is exceeded. In that case, the key is not covered by the table.
+3. **Reconstruct the chain:** take the matching start-point from the table and encrypt repeatedly until you reach $C$. **The value just before $C$ is the unknown key** (or another key that maps $P$ to $C$: check every candidate on a second pair).
+
+**Slide example.** The table contains `b103 → 30a0`, `a57d → f821` and `8430 → fb39`. The observed ciphertext is `ae2c`, which is not an end-point. Next, $E_{\texttt{ae2c}}(P_0) = \texttt{8ff1}$, not an end-point. Then $E_{\texttt{8ff1}}(P_0) = \texttt{30a0}$, which **is** an end-point, belonging to start-point `b103`. Recomputing from `b103` gives `ae2c` in one step. So `b103` precedes `ae2c` and $k^* = \texttt{b103}$.
+
+```mermaid
+flowchart TD
+  C0["Observed C = ae2c"] --> Q1{"C is an end-point?"}
+  Q1 -->|no| F1["C = E_C(P0)"]
+  F1 --> Q1
+  Q1 -->|yes| R["Take start-point of that chain"]
+  R --> W["Walk chain until C appears"]
+  W --> K["Predecessor of C = key"]
+```
+
+The online cost is about $t$ function evaluations to reach end-points, plus up to $t$ more for each end-point match (every false alarm costs a full rebuild), per table.
+
+### Chain collisions
+
+Finding an end-point in the table **does not guarantee** that the pre-image lies in that chain. Two chains can **collide**: in the slide, chain `a57d → 3e21 → 0193` and chain `90a0 → d637 → 0193` both reach `0193`. From that point on they are identical and end at the same end-point `e513`. This is called a **merge**.
+
+Why does this happen? For a **fixed key**, the map plaintext → ciphertext is a **bijection** (a permutation, otherwise decryption would be impossible). The chain uses a different map: **key → ciphertext** for a fixed plaintext. That map behaves like a **random function**. Many keys can lead to the same ciphertext and some values have no pre-image (the slides contrast "bijection vs. surjection"). Iterating a random function produces a **random mapping graph**: each component is a cycle with trees hanging off it, and there is typically one **giant component**. Chains are paths in these trees, and paths in the same tree eventually merge.
+
+Consequences:
+- **Wasted space** – merged chains cover the same values twice.
+- **False alarms** – the end-point matches, but the key is not in the reconstructed chain. The attacker wastes a chain reconstruction and continues.
+- **The bigger the table, the higher the collision probability.** Beyond a certain size, new chains mostly merge into existing ones, so a single table cannot cover the whole key space.
+
+The widget builds chains over a toy key space: click a key and follow the online phase, including merges, false alarms and keys the table misses.
+
+<HellmanChainLab />
+
+### Multiple Hellman tables
+
+**Fix:** add a **reduction function** $R$ after the encryption, e.g., **XOR with a fixed pattern**. Then build a **separate table for each reduction function**. In the slide, the same ciphertext reduced with the orange function gives `0193`, but with the blue function it gives `3910`. Chains therefore use
+
+$$ x_{i+1} = R_j\big(E_{x_i}(P_0)\big) \qquad \text{in table } j. $$
+
+- If two chains from **different** tables collide (same value, different reduction function), they **do not merge**. The next step applies different reductions and the values diverge.
+- So **several tables cover more values than one large table** of the same total size.
+- The downside: **the look-up is necessary in all tables**, with that table's reduction function, which multiplies the online time.
+
+<Formula title="Hellman's trade-off curve">
+
+Let $N = 2^k$ be the search space. Use $\ell$ tables, each with $m$ chains of length $t$, and choose the parameters with $m t^2 \approx N$ and $\ell \approx t$. Then:
+
+$$ M = m\ell, \qquad T = t\ell = t^2, \qquad P \approx m t \ell \approx N $$
+
+$$ \boxed{\,T M^2 = N^2\,} $$
+
+Check: $T M^2 = t^2 \cdot m^2 t^2 = (m t^2)^2 = N^2$.
+
+**Typical point:** $T = M = N^{2/3}$. For DES ($N = 2^{56}$): $T = M = 2^{112/3} \approx 2^{37.3}$, after a one-time pre-computation of about $2^{56}$.
+
+**Other points:** for given memory, $T = N^2/M^2$. With $N = 2^{56}$ and $M = 2^{40}$: $T = 2^{112-80} = 2^{32}$.
+
+</Formula>
+
+<Callout type="exam" title="Exam trap: the pre-computation is not free">
+
+Hellman tables reduce the *online* time and the memory. The one-time **pre-computation still costs about $N$** (a full exhaustive search). The attack pays off when the tables are reused for many targets, or when the online phase must be fast (e.g., real-time decryption).
+
+</Callout>
+
+<KeyPoints>
+
+- Hellman (1980): chains $x \to E_x(P_0) \to \cdots$, store only (start-point, end-point), sorted by end-point.
+- Online: iterate from $C$ until an end-point matches, then rebuild the chain from its start-point. The predecessor of $C$ is the key.
+- Chains merge because key → ciphertext is not a bijection (random mapping). Merges waste space and cause false alarms.
+- Multiple tables with different reduction functions avoid merges between tables, but each must be searched.
+- Trade-off $TM^2 = N^2$, e.g., $T = M = N^{2/3}$. Pre-computation is about $N$.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-07", "cryptanalysis-08", "cryptanalysis-13", "cryptanalysis-37"]} />
+
+## Rainbow tables
+
+### One table, many colours
+
+<Definition term="Rainbow table">
+
+A single time–memory trade-off table in which **each step of a chain uses a different reduction function** $R_1, R_2, \ldots, R_t$ (the "colours"):
+$$ x_{i+1} = R_{i+1}\big(f(x_i)\big). $$
+Proposed by Oechslin (2003) as an improvement on Hellman tables.
+
+</Definition>
+
+**Fewer collisions.** In a rainbow table, two chains merge only if they collide **at the same position**, i.e., under the **same reduction function**. If they meet at different positions, the next steps use different reductions and the chains separate again. A single rainbow table therefore behaves like many Hellman tables, without having to search each one.
+
+### Look-up in a rainbow table
+
+The look-up is more complicated: **which reduction function should be applied first?** The attacker does not know at which position of a chain the target value sits, so they **try all possibilities**:
+
+1. Assume the target is at the last position: apply $R_t$ and compare with end-points.
+2. Assume it is one step earlier: apply $R_{t-1}$, then $f$, then $R_t$, and compare.
+3. … continue until position 1.
+4. On a match, rebuild the chain from its start-point to find the pre-image. Check for a false alarm.
+
+Assuming position $i$ costs about $t - i$ steps, so the total is $1 + 2 + \cdots + t \approx t^2/2$ evaluations. That is about half of what $t$ Hellman tables of length $t$ would need ($t \cdot t = t^2$).
+
+```mermaid
+flowchart LR
+  S["SP b103"] -->|"f, R1"| A["..."]
+  A -->|"f, R2"| B["ae2c?"]
+  B -->|"f, R3"| C["..."]
+  C -->|"f, Rt"| E["EP 30a0"]
+```
+
+### Colour combinations
+
+There are many variants: **how many colours** are used, and **how they are distributed** along the chain. For example, blocks of the same colour (`RRRR BBBB PPPP`) or a cycling pattern (`RBP RBP RBP RBP`). The choice changes the collision behaviour and the look-up cost.
+
+<Compare title="Multiple Hellman tables vs rainbow table" left="Multiple Hellman tables" right="Rainbow table" rows={[
+  ["Reduction functions", "One per table, the same along each chain", "A different one at each chain position"],
+  ["Number of tables", "Many (about $t$)", "One (or a few)"],
+  ["When chains merge", "Collision within the same table", "Collision at the same position only"],
+  ["Look-up", "Iterate in every table separately", "Try every possible starting position"],
+  ["Look-up cost", "About $t^2$", "About $t^2/2$"],
+]} />
+
+<KeyPoints>
+
+- Rainbow table = single table whose reduction function changes at each step (colour).
+- Merges only when chains collide at the same position, so there are fewer collisions.
+- Look-up must try every possible position. The cost is about $t^2/2$.
+- Variants differ in the number and distribution of colours.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-09", "cryptanalysis-18", "cryptanalysis-25"]} />
+
+## Defences against tables
+
+All table attacks rely on **one table serving many targets**. Defences break that reuse or make each evaluation slower.
+
+<Definition term="Salting">
+
+Add **public**, per-instance information (the **salt**) to the key or password before processing, e.g., store $H(\text{salt} \parallel \text{password})$ together with the salt. Each Hellman or rainbow table is then **bound to a single salt value** and cannot be reused for other salts. With an $s$-bit random salt, a universal table would need $2^s$ times more work and space.
+
+</Definition>
+
+<Definition term="Key strengthening">
+
+Add a **small random salt that is not saved**. Whoever wants to use the key, including the legitimate user, must do a **small exhaustive search over the missing salt bits during each decryption**. With $s$ unsaved bits, every guess of the attacker also costs up to $2^s$ trials, which adds up to $s$ bits to the attacker's work. It is **similar to key stretching**: both deliberately make every key derivation slower.
+
+</Definition>
+
+<Compare title="Salting vs key strengthening" left="Salting" right="Key strengthening" rows={[
+  ["Salt stored?", "Yes, public, stored with the hash or ciphertext", "No – it is discarded"],
+  ["Main effect", "Tables become per-salt, so no reuse", "Each key test needs a small brute force"],
+  ["Cost for legitimate user", "Negligible", "Up to $2^s$ trials per use"],
+  ["Cost for attacker", "Must build tables per salt (or brute-force each target)", "Work multiplied by up to $2^s$"],
+  ["Related to", "Unique per-user values", "Key stretching (iterated hashing)"],
+]} />
+
+<Compare title="Key stretching vs key strengthening" left="Key stretching" right="Key strengthening" rows={[
+  ["Mechanism", "Iterate a function many times (e.g., PBKDF2 with $c$ iterations)", "Append $s$ random bits that are thrown away"],
+  ["Extra cost per guess", "Factor $c$ – deterministic", "Factor $2^s$ per wrong guess (all salt values must be ruled out); about $2^{s-1}$ for the correct one"],
+  ["Shared idea", "Slow down every single key derivation", "Slow down every single key derivation"],
+]} />
+
+<Callout type="example" title="Worked example: key strengthening">
+
+A password space has $2^{40}$ candidates. With 10 unsaved salt bits, the attacker must try $2^{40} \cdot 2^{10} = 2^{50}$ combinations in the worst case. The legitimate user, who knows the password, tries only up to $2^{10} = 1024$ salt values per login.
+
+</Callout>
+
+<Callout type="exam" title="Exam question pattern">
+
+"How do you protect stored password hashes against rainbow tables?" **Salting**: a unique random salt per password makes precomputed tables useless, so each password must be attacked separately. Add **key stretching** (many hash iterations, or a slow password hash) to make each guess expensive. Do not claim that salting stops brute force against a single password. It only stops *reuse* of precomputation across many targets.
+
+</Callout>
+
+<KeyPoints>
+
+- Salt = public value added to the key. Tables become bound to one salt and cannot be reused.
+- Key strengthening = small *unsaved* salt. Everyone brute-forces it on each use, adding up to $s$ bits.
+- Key stretching = iterate the KDF. Similar effect: slower guessing.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-10", "cryptanalysis-16", "cryptanalysis-28", "cryptanalysis-44"]} />
+
+## Time–memory trade-offs
+
+### The trade-off space
+
+The general principle: **the more memory we are willing to use, the less time is required**, and vice versa.
+
+- **Extreme cases:** the **pre-computation attack** (no online time, memory $N$) and **exhaustive search** (no memory, time $N$).
+- **Plenty of strategies in between**, e.g., Hellman tables and rainbow tables.
+- The approach also applies to **asymmetric cryptography**.
+
+The slide's graph plots memory complexity (vertical) against time complexity (horizontal). Pre-computation sits at the top-left (memory $N$, time about 0). Exhaustive search sits at the bottom-right (time $N$, memory about 0). The Hellman curve $TM^2 = N^2$ (approximately) connects them. Two regions are **uninteresting**: using more memory than pre-computation ($M > N$), or more time than exhaustive search ($T > N$).
+
+| Strategy | Time $T$ | Memory $M$ | Pre-computation |
+|---|---|---|---|
+| Exhaustive search | $N$ | $1$ | none |
+| Pre-computation | $1$ | $N$ | $N$ |
+| Hellman tables | $N^2/M^2$ (e.g., $N^{2/3}$) | e.g., $N^{2/3}$ | about $N$ |
+
+### Adding data: TMDTO
+
+If the attacker has **more data**, for example many ciphertexts of which inverting **any one** suffices, they can also trade **data** $D$. This is the **time–memory–data trade-off (TMDTO)**. It typically applies to stream ciphers, where each keystream segment corresponds to an internal state and recovering any one state breaks the cipher.
+
+<Formula title="Trade-off curves (slide 30)">
+
+$$ \text{Hellman TMTO:}\quad T M^2 = N^2 $$
+$$ \text{Hellman TMDTO:}\quad T M^2 D^2 = N^2 $$
+$$ \text{Quantum-accelerated TMDTO (Dunkelman et al., 2024):}\quad T^{4/3} M^2 D^2 = N^2 $$
+
+**Worked example.** $N = 2^{60}$, $M = 2^{24}$, $D = 2^{12}$.
+- Classical TMDTO: $T = \dfrac{N^2}{M^2 D^2} = 2^{120 - 48 - 24} = 2^{48}$.
+- Quantum TMDTO: $T^{4/3} = 2^{48}$, so $T = 2^{48 \cdot 3/4} = 2^{36}$.
+
+**Intuition:** with $D$ targets, a table needs to cover only about $N/D$ points to hit one of them. The pre-computation also drops to about $N/D$.
+
+</Formula>
+
+<Callout type="tip" title="How to solve trade-off calculations">
+
+Take logarithms base 2 and turn products into sums. For $TM^2D^2 = N^2$: $\log T + 2\log M + 2\log D = 2\log N$. With $\log N = 60$, $\log M = 24$, $\log D = 12$: $\log T = 120 - 48 - 24 = 48$. For the quantum curve: $\tfrac{4}{3}\log T = 48$, so $\log T = 36$.
+
+</Callout>
+
+### Trade-offs in the real world
+
+The slides list three groups:
+- **Brute force:** **WPA/WPA2-PSK** (offline passphrase guessing from a captured handshake) and **MSCHAPv2**, whose security reduces to a single DES key. The **crack.sh** service cracks it.
+- **Rainbow tables:** **password hash pre-images**, e.g., **project-rainbowcrack.com** (unsalted hashes).
+- **Hellman tables:** **A5/1 – GSM decryption**. Barkan, Biham and Keller, "Instant ciphertext-only cryptanalysis of GSM encrypted communication", *Journal of Cryptology* 21(3), 2008.
+
+<Timeline items={[
+  { year: "1883", title: "Kerckhoffs' principle", text: "Security must rest on the key only, not on the secrecy of the design." },
+  { year: "1974", title: "Differential ideas at IBM", text: "The DES design team knew differential cryptanalysis and kept it secret." },
+  { year: "1980", title: "Hellman's TMTO", text: "\"A cryptanalytic time-memory trade-off\" – chains and multiple tables, $TM^2 = N^2$." },
+  { year: "1990", title: "Differential cryptanalysis", text: "Published by Biham and Shamir." },
+  { year: "1992", title: "Linear cryptanalysis", text: "Introduced by Matsui and Yamagishi (per the slides)." },
+  { year: "1999", title: "Slide attacks", text: "Biryukov and Wagner, FSE 1999." },
+  { year: "2003", title: "Rainbow tables", text: "Oechslin, \"Making a faster cryptanalytic time-memory trade-off\", CRYPTO 2003." },
+  { year: "2008", title: "KeeLoq and GSM", text: "Practical slide-based attack on KeeLoq (EUROCRYPT 2008). Instant ciphertext-only cryptanalysis of GSM A5/1 (J. Cryptology 2008)." },
+  { year: "2024", title: "Quantum TMDTO", text: "Dunkelman, Keller, Ronen, Shamir: $T^{4/3}M^2D^2 = N^2$." },
+]} />
+
+### Practical considerations
+
+Building and using large tables is an engineering problem:
+- **Storage medium** – a look-up is a **random read**, so storage with high random-read IOPS (e.g., SSDs) is needed for rapid access to end-points.
+- **Efficient representation** of start-points and end-points, e.g., sequential start-points need fewer bits.
+- **Indexing the end-points** so that a look-up does not scan the table.
+- **Balancing** the speed of storage access against the speed of chain computation (GPUs compute chains fast, so storage may become the bottleneck).
+- **OS bottlenecks** – file systems, caches and I/O scheduling.
+
+### We can do better…
+
+Generic attacks ignore everything about the target. Better attacks become possible:
+- **if we have more data to analyse**, e.g., more plaintext–ciphertext pairs – this is the time–memory–data trade-off;
+- **if we know the structure of the system** – e.g., the cipher's structure can enable better attacks: meet-in-the-middle, linear and differential cryptanalysis, the slide attack.
+
+<KeyPoints>
+
+- Trade time for memory. The extremes are pre-computation ($M = N$) and brute force ($T = N$).
+- TMTO: $TM^2 = N^2$. TMDTO: $TM^2D^2 = N^2$. Quantum TMDTO (2024): $T^{4/3}M^2D^2 = N^2$.
+- Real world: WPA/WPA2-PSK and MSCHAPv2 (brute force), password hashes (rainbow tables), A5/1 GSM (Hellman tables).
+- Practice is limited by random-read IOPS, representation, indexing and balancing I/O against computation.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-42", "cryptanalysis-43", "cryptanalysis-34", "cryptanalysis-38"]} />
+
+## Meet-in-the-middle attack
+
+### Why double encryption is weak
+
+A natural idea for strengthening DES's short 56-bit key is to encrypt twice with two independent keys:
+$$ C = E_{K_2}\big(E_{K_1}(P)\big). $$
+The key is now 112 bits, so brute force costs $2^{112}$. But the structure has **two independent parts**, and that enables a much faster attack.
+
+<Definition term="Meet-in-the-middle attack (MITM)">
+
+An attack on a cryptosystem made of **two (or more) independent parts** with separate keys. Given a known pair $(P, C)$:
+1. **Forward:** build a pre-computed table of $E_{K_1}(P)$ for the plaintext and **all possibilities for the first key** $K_1$.
+2. **Backward:** try exhaustive-search decryption $D_{K_2}(C)$ of the ciphertext for **all possibilities for the second key** $K_2$.
+3. **Match:** look for **matching intermediate values**. A match $E_{K_1}(P) = D_{K_2}(C)$ gives a candidate key pair $(K_1, K_2)$.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  P["P = 1234"] --> E1["DES with K1"]
+  E1 --> X["intermediate value"]
+  X --> E2["DES with K2"]
+  E2 --> C["C = a63d"]
+  T1["Table: E_K1(P) for all 2^56 K1"] -.->|"match"| X
+  T2["D_K2(C) for all 2^56 K2"] -.->|"match"| X
+```
+
+<Formula title="MITM on 2DES (56-bit keys)">
+
+$$ \text{Memory} = 2^{56}, \qquad \text{Time} = 2^{56} + 2^{56} = 2^{57} $$
+
+That is **nearly the effective security of single DES** ($2^{56}$), not the $2^{112}$ the key length suggests. The time is a *sum*, because the two halves are searched independently and only meet in the table.
+
+</Formula>
+
+- **The pre-computation cannot be reused.** The table depends on the particular plaintext $P$. This is different from the pre-computation attack. MITM therefore needs only **known plaintext**, not chosen plaintext.
+- **False matches.** There are $2^{112}$ key pairs but only $2^{64}$ possible intermediate values (64-bit block). For one pair $(P, C)$, about $2^{112}/2^{64} = 2^{48}$ key pairs match by chance. Testing the candidates on a **second known pair** leaves only the correct key with high probability ($2^{48}/2^{64} < 1$ expected false survivors). *(Standard analysis, beyond the slides.)*
+
+The widget runs the forward table and the backward search on a toy double cipher, then shows how extra known pairs remove the chance matches.
+
+<MitmLab />
+
+### More complex structures: 3DES with two keys
+
+MITM also applies to **more complex internal structures**. In **3-DES-2** (three DES operations with keys $K_1, K_2, K_1$), the slides show that **only 2 keys are sufficient** for MITM:
+- Table on one side: the first DES operation under all $K_1$: $O(2^{56})$ memory.
+- From the other side: go back through the remaining two DES operations for all pairs $(K_1, K_2)$: $O(2^{112})$ time.
+
+So 3-DES-2 resists this MITM at about **112 bits**, which is why triple encryption (rather than double) was used to strengthen DES.
+
+```mermaid
+flowchart LR
+  P["P"] --> A["DES K1"]
+  A --> B["DES K2"]
+  B --> C["DES K1"]
+  C --> X["C"]
+  T["Table on P, all K1: 2^56"] -.-> A
+  Y["Back from C, all K1,K2: 2^112"] -.-> B
+```
+
+<Compare title="Pre-computation attack vs meet-in-the-middle" left="Pre-computation" right="Meet-in-the-middle" rows={[
+  ["Target", "Any cipher", "Composition of independent parts (e.g., 2DES)"],
+  ["Attack model", "Chosen plaintext (fixed $P_0$)", "Known plaintext"],
+  ["Table", "$E_k(P_0)$ for all keys", "$E_{K_1}(P)$ for all first keys"],
+  ["Reusable table?", "Yes – same $P_0$ for every target", "No – depends on the particular $P$"],
+  ["Online time", "$O(1)$", "$2^{56}$ backward decryptions (2DES)"],
+]} />
+
+<Callout type="exam" title="Exam question: why is 2DES not 112-bit secure?">
+
+Answer in 3–4 lines: "2DES $C = E_{K_2}(E_{K_1}(P))$ falls to **meet-in-the-middle** with a known pair. Encrypt $P$ under all $2^{56}$ $K_1$ and store the results. Decrypt $C$ under all $2^{56}$ $K_2$ and look for a match in the middle. **Time $2^{56}+2^{56} = 2^{57}$, memory $2^{56}$**, so the security is about 57 bits, nearly that of single DES." Bonus: verify candidates with a second pair. 3DES with two keys needs $2^{112}$ time.
+
+</Callout>
+
+<KeyPoints>
+
+- MITM needs two (or more) independent parts. Attack from both ends and match in the middle.
+- 2DES: memory $2^{56}$, time $2^{57}$, so about single-DES security. KPA, table not reusable.
+- 3-DES-2 ($K_1, K_2, K_1$): MITM costs $O(2^{112})$ time with $O(2^{56})$ memory.
+- Expect about $2^{48}$ false matches per pair for 2DES. Check them with a second pair.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-06", "cryptanalysis-20", "cryptanalysis-36", "cryptanalysis-23"]} />
+
+## Linear and differential cryptanalysis
+
+These are the two most important **structure-based** attacks on block ciphers. Both **exploit the structure and imperfections of ciphers**. They are the "new powerful attacks" that made designers **add more rounds** – and this is what motivates the slide attack.
+
+### Linear cryptanalysis
+
+<Definition term="Linear cryptanalysis">
+
+A **known-plaintext** attack, introduced by **Matsui and Yamagishi (1992)**. It looks for **linear equations** (XORs) over plaintext, ciphertext and key bits that hold with probability **different from ½** (the slides say "larger than ½"; a probability below ½ is equally useful, since the complementary equation then holds with probability above ½), e.g.
+$$ P_0 \oplus P_6 \oplus \cdots \oplus C_2 \oplus C_8 \oplus K_3 \oplus K_5 = 0. $$
+It builds such a **linear approximation of the whole cipher** by chaining approximations of the individual rounds.
+
+</Definition>
+
+**Intuition.** For an ideal cipher, any such XOR equation holds with probability exactly ½. If an equation holds with probability $p = \tfrac12 + \varepsilon$, collect many known pairs and count how often the plaintext/ciphertext part equals 0. The majority reveals the key parity $K_3 \oplus K_5$, i.e., one bit of information about the key. Repeating with other equations gives more key bits, and brute force finishes the rest.
+
+<Formula title="Bias and data requirement (rule of thumb, beyond the slides)">
+
+$$ \varepsilon = \left| p - \tfrac12 \right|, \qquad D \approx \frac{c}{\varepsilon^{2}} $$
+
+The data needed grows with the inverse square of the bias. Halving the bias quadruples the number of known plaintexts. Matsui's attack on full 16-round DES needed about $2^{43}$ known plaintexts.
+
+</Formula>
+
+### Differential cryptanalysis
+
+<Definition term="Differential cryptanalysis">
+
+A **chosen-plaintext** attack, **published by Biham and Shamir in 1990** (already **discovered by the IBM team in 1974** while designing DES, which is why DES's S-boxes resist it). It **observes how changes in the input affect the output**. The attacker encrypts **plaintext pairs with a constant difference** $\Delta P = P \oplus P'$ and studies the **differences of the resulting ciphertext pairs** $\Delta C = C \oplus C'$.
+
+</Definition>
+
+**Intuition.** For an ideal cipher, a fixed input difference leads to a uniformly random output difference. In a real cipher, some input difference $\Delta P$ propagates to a particular difference $\Delta$ before the last round with probability $p$ that is much higher than random (a **differential characteristic**). The attacker guesses the last-round key bits and keeps the guess that most often produces the expected difference. The model must be **chosen plaintext**, because the attacker needs pairs with the exact difference $\Delta P$. Random known pairs almost never have it.
+
+<Formula title="Data requirement (rule of thumb, beyond the slides)">
+
+$$ D \approx \frac{c}{p} \text{ chosen-plaintext pairs} $$
+
+$p$ is the probability of the differential characteristic. Biham–Shamir's attack on full 16-round DES needed about $2^{47}$ chosen plaintexts.
+
+</Formula>
+
+<Compare title="Linear vs differential cryptanalysis" left="Linear" right="Differential" rows={[
+  ["Published", "Matsui and Yamagishi, 1992", "Biham and Shamir, 1990 (known at IBM in 1974)"],
+  ["Attack model", "**Known plaintext**", "**Chosen plaintext**"],
+  ["What it exploits", "Linear (XOR) relation between P, C and K bits with probability $\\ne \\tfrac12$", "Input difference $\\Delta P$ leading to output difference $\\Delta C$ with high probability"],
+  ["Data unit", "Individual known pairs $(P, C)$", "Pairs of plaintexts with a fixed difference"],
+  ["Key quantity", "Bias $\\varepsilon = \\lvert p - \\tfrac12 \\rvert$, data about $1/\\varepsilon^2$", "Characteristic probability $p$, data about $1/p$"],
+  ["Designer's answer", "More rounds, non-linear S-boxes", "More rounds, S-boxes with flat difference tables"],
+]} />
+
+<KeyPoints>
+
+- Linear: KPA, linear relations of P, C and K bits with probability $\ne \tfrac12$, building a linear approximation of the cipher.
+- Differential: CPA, pairs with a constant difference, study how output differences behave. Published 1990, known at IBM in 1974.
+- Both exploit structure and imperfections. Designers responded by adding rounds.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-05", "cryptanalysis-30"]} />
+
+## Slide attack
+
+### Motivation
+
+After linear and differential cryptanalysis, **designers increased complexity by adding more rounds**, because these attacks get exponentially harder with every round. The rounds themselves stayed **relatively simple and potentially weak**. The **slide attack** (Biryukov and Wagner, 1999) exploits exactly this. Its **complexity is independent of the number of rounds**. Adding rounds does not help at all if every round is the same.
+
+### Requirements
+
+1. **Cipher decomposition:** the cipher must be **decomposable into multiple applications of an identical function** $F$. $F$ may be a single round, or several rounds, and depends on the (intermediate) plaintext and the key. $F$ should be as **simple as possible**:
+$$ C = F^n(P, K) = F(F(\cdots F(P, K) \cdots, K), K). $$
+2. $F$ must be **vulnerable to a known-plaintext attack**: given one or a few input/output pairs of $F$, the key can be recovered easily.
+3. The **cipher's internal structure must be known** (Kerckhoffs' principle).
+
+In practice, requirement 1 means **identical round keys**, or a key schedule that repeats with a short period.
+
+### Slid pairs
+
+<Definition term="Slid pair">
+
+Two plaintext–ciphertext pairs $(P, C)$ and $(P', C')$, encrypted under the same key $K$, such that
+$$ P' = F(P, K) \quad \text{and} \quad C' = F(C, K). $$
+
+</Definition>
+
+**Why the second equation holds automatically.** Write the encryption of $P$ as $P \to F \to F \to \cdots \to F \to C$. Shift ("slide") a second copy of the cipher by one round, starting from $P' = F(P, K)$. The second copy runs through the same $n$ rounds, so it is one $F$ ahead: $C' = F^n(P') = F^n(F(P)) = F(F^n(P)) = F(C)$. A slid pair therefore gives **two input/output pairs of the single round $F$**: $(P, P')$ and $(C, C')$. Because $F$ is weak against known-plaintext attacks, these pairs reveal $K$.
+
+```mermaid
+flowchart LR
+  P["P"] --> F1["F"] --> F2["F"] --> F3["..."] --> F4["F"] --> C["C"]
+  Pp["P' = F(P)"] --> G1["F"] --> G2["..."] --> G3["F"] --> G4["F"] --> Cp["C' = F(C)"]
+```
+
+### Attack procedure
+
+1. **Collect $O(2^{b/2})$ known plaintext–ciphertext pairs** ($b$ = block length). **All pairs must use the same key!** By the **birthday paradox**, among $n$ texts there are about $n^2/2$ pairs of texts. Each pair is slid with probability about $2^{-b}$. So with $n \approx 2^{b/2}$ texts we expect a slid pair with high probability.
+2. **Identify (potential) slid pairs.**
+3. **For each candidate slid pair, deduce the key from $F$.** Potential keys are **verified by trial encryption**.
+
+**Identifying slid pairs** is the hard part. In general you must test whether $P' = F(P, K)$ and $C' = F(C, K)$ for *some* key, for every pair of pairs. This means testing all keys for each pair of pairs, which is **unusable in the general case**. The search **requires optimisations based on the internal structure** of $F$.
+
+### Worked example: a toy Feistel cipher
+
+The slides use a **Feistel cipher with an 8-bit block and a 4-bit key**. One round maps $(L_1, R_1) = (P_L, P_R)$ to
+
+$$ L_2 = R_1 = P_R, \qquad R_2 = (L_1 \oplus K) \lll 1, $$
+
+where $\lll 1$ is a rotation left by one bit within 4 bits. The right half passes through unchanged to the left. Therefore a slid pair must satisfy the **additional properties**
+
+$$ P_R = P'_L \qquad\text{and}\qquad C_R = C'_L. $$
+
+These conditions can be tested **without knowing $K$**, and that is the structural shortcut. **Sort the known plaintexts by $P_L$** and match each $P_R$ against the sorted list, in $O(n \log n)$ time. Here only $n = 2^{b/4}$ texts are needed.
+
+Known pairs (from the slide):
+
+| Plaintext | Ciphertext |
+|---|---|
+| 0000 **1011** | 1011 **0110** |
+| 0001 1110 | 1110 1110 |
+| 0001 1101 | 0010 1110 |
+| 0011 1010 | 1111 1111 |
+| 1010 1001 | 0011 0011 |
+| **1011** 1100 | **0110** 1011 |
+| 1101 0110 | 1100 1000 |
+| 1111 0100 | 0100 1001 |
+
+- $(P, C) = (0000\ 1011,\ 1011\ 0110)$ and $(P', C') = (1011\ 1100,\ 0110\ 1011)$.
+- Check: $P_R = 1011 = P'_L$ and $C_R = 0110 = C'_L$. This is a candidate slid pair.
+- Key: $(P_L \oplus K) \lll 1 = P'_R$, so $K = (P'_R \ggg 1) \oplus P_L = (1100 \ggg 1) \oplus 0000 = 0110 \oplus 0000 = 0110$.
+- Verify on the ciphertext side: $C'_R = (C_L \oplus K) \lll 1 = (1011 \oplus 0110) \lll 1 = 1101 \lll 1 = 1011$. ✓ (This matches $C' = 0110\ 1011$ and confirms that the shift is a rotation.)
+
+### Complexity
+
+<Formula title="Slide attack complexity">
+
+- **Data:** in general $O(2^{b/2})$ known plaintext–ciphertext pairs (birthday paradox on a $b$-bit condition).
+  - Only $O(2^{b/4})$ for **bad Feistel ciphers**: $F$ modifies **only half** of the input, so the slid-pair condition $P_R = P'_L$ involves only $b/2$ bits, and the birthday bound gives $2^{(b/2)/2} = 2^{b/4}$.
+- **Searching for a slid pair:** combining each pair of pairs costs $O\big((2^{b/2})^2\big) = O(2^b)$.
+- **Deducing the key:** depends on the complexity of $F$. In the worst case it costs $O(2^k)$ per candidate, so up to $O(2^b \cdot 2^k) = O(2^{k+b})$ for the whole attack. *(The slide writes this as $O(2^{kb})$; it means the product of the two costs.)*
+- **Testing a found key:** $O(1)$.
+
+**Examples:** for $b = 64$, about $2^{32}$ known pairs in general, $2^{16}$ for a weak Feistel. For $b = 128$, about $2^{64}$ pairs. None of these numbers depends on the number of rounds.
+
+</Formula>
+
+### Prevention and real-world attacks
+
+- **Make $F$ more complex** – increase the difficulty of extracting the key from one round.
+- **Key scheduling to make rounds different** – different round keys (or round constants) break self-similarity, so no slid pairs exist.
+- **Real world: KeeLoq** – a block cipher used in **remote controls for cars and doors**. Indesteege et al., "A practical attack on KeeLoq", EUROCRYPT 2008, combined slide and meet-in-the-middle techniques. KeeLoq reuses its 64-bit key cyclically in every round, which makes it self-similar.
+
+<Callout type="exam" title="Exam trap: rounds do not help">
+
+"Will doubling the number of rounds stop a slide attack?" **No.** The slide attack's complexity is independent of the number of rounds. It needs only self-similarity (identical $F$) and a weak $F$. Fix it with a **round-dependent key schedule** or round constants, or by making $F$ harder to invert from one input/output pair.
+
+</Callout>
+
+<KeyPoints>
+
+- Requirements: cipher = $F^n$ with identical $F$, $F$ weak against KPA, structure known.
+- Slid pair: $P' = F(P, K)$ and $C' = F(C, K)$, giving two I/O pairs of $F$.
+- Data $O(2^{b/2})$ known pairs (birthday), $O(2^{b/4})$ for weak Feistel. Pair search $O(2^b)$. Key extraction up to $O(2^k)$ per candidate.
+- Independent of the number of rounds. Prevent it with different round keys or a more complex $F$. Real-world target: KeeLoq.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-11", "cryptanalysis-12", "cryptanalysis-19", "cryptanalysis-40"]} />
+
+## Generic bounds you must know
+
+Several exam calculations reuse the same few bounds. *(The birthday bound is used in the slides for the slide attack. The other rows are collected here for convenience.)*
+
+<Formula title="Birthday bound">
+
+$$ P[\text{collision among } q \text{ samples from } 2^n] \approx 1 - e^{-q^2/2^{n+1}} $$
+
+A collision is expected after about $q \approx 2^{n/2}$ samples. Examples:
+- Hash collisions on an $n$-bit hash: about $2^{n/2}$ work, so SHA-256 gives 128-bit collision resistance.
+- Slide attack on a $b$-bit block: $2^{b/2}$ known pairs.
+
+</Formula>
+
+<BirthdayCalculator />
+
+| Attack | Model | Time | Memory | Data |
+|---|---|---|---|---|
+| Exhaustive search | KPA / COA | $2^k$ (avg $2^{k-1}$) | $O(1)$ | 1–2 pairs |
+| Pre-computation | CPA | $O(1)$ (+ $2^k$ once) | $2^k$ | 1 chosen pair |
+| Hellman table | CPA (block ciphers) | $N^2/M^2$ (e.g., $N^{2/3}$) | e.g., $N^{2/3}$ | 1 chosen pair |
+| TMDTO | – | $N^2/(M^2D^2)$ | $M$ | $D$ |
+| MITM on 2DES | KPA | $2^{57}$ | $2^{56}$ | about 2 pairs |
+| MITM on 3-DES-2 | KPA | $2^{112}$ | $2^{56}$ | few pairs |
+| Slide attack | KPA | up to $O(2^{b+k})$ | – | $2^{b/2}$ (weak Feistel $2^{b/4}$) |
+| Linear cryptanalysis | KPA | – | – | about $1/\varepsilon^2$ |
+| Differential cryptanalysis | CPA | – | – | about $1/p$ |
+
+<KeyPoints>
+
+- Birthday: about $2^{n/2}$ samples for a collision in an $n$-bit space.
+- Memorise the complexity table above. Most numeric exam questions reduce to it.
+
+</KeyPoints>
+
+<Quiz ids={["cryptanalysis-41", "cryptanalysis-45", "cryptanalysis-48"]} />
+
+## Exam cheat sheet
+
+**Attack models** (by attacker power, weakest to strongest)
+- **COA** – only ciphertexts. Needs recognisable plaintext.
+- **KPA** – pairs $(P, C)$, not chosen.
+- **CPA** – attacker chooses $P$ and gets $C$. **Adaptive CPA** – choices depend on previous answers.
+- **CCA** – attacker chooses $C$ and gets $P$. **Adaptive CCA** – the same, adaptively.
+- *(Beyond the slides)* **Related-key** – encryptions under keys with a known relation to $K$.
+- **Kerckhoffs:** everything except the key is public.
+
+**Which model each attack needs**
+- KPA: brute force (even COA), MITM, linear cryptanalysis, slide attack.
+- CPA: pre-computation, Hellman/rainbow tables on block ciphers ($f(k) = E_k(P_0)$), differential cryptanalysis.
+
+**Exhaustive search:** time $O(2^k)$ (average $2^{k-1}$), memory $O(1)$. Any cipher. Heuristics such as dictionary attacks (WPA/WPA2). Defences: bigger key space, key stretching. DES at $10^9$ keys/s takes about 834 days worst case.
+
+**Pre-computation:** CPA with fixed $P_0$. Memory $O(2^k)$, time $O(1)$ (storage dependent), pre-computation $O(2^k)$ once. One table per cryptosystem. Defences: bigger key space, disallow CPA.
+
+**Hellman tables (1980):** chains $x_{i+1} = R(E_{x_i}(P_0))$. Store (SP, EP) sorted by EP. Online: iterate $C$ until an EP matches, rebuild the chain from its SP, and the predecessor of $C$ is the key. Pre-image of any one-way function. Chains **merge** (key → ciphertext is a random mapping, not a bijection), causing wasted space and false alarms. **Multiple tables** with different reduction functions (e.g., XOR with a pattern) do not merge across tables, but every table must be searched. $\boxed{TM^2 = N^2}$, $T = M = N^{2/3}$, pre-computation about $N$. DES: $2^{37.3}$.
+
+**Rainbow tables (Oechslin 2003):** one table, a different reduction function per column. Merges only at the same position, so fewer collisions. Look-up tries all $t$ positions, about $t^2/2$. Variants differ in the number and distribution of colours.
+
+**Defences against tables:** **salting** (public salt, tables bound to one salt, no reuse). **Key strengthening** (small *unsaved* salt, everyone brute-forces $2^s$, adding up to $s$ bits for the attacker; similar to key stretching).
+
+**Trade-offs:** $TM^2 = N^2$. TMDTO $TM^2D^2 = N^2$. Quantum TMDTO (Dunkelman et al. 2024) $T^{4/3}M^2D^2 = N^2$. Solve with $\log_2$: e.g., $N = 2^{60}, M = 2^{24}, D = 2^{12}$ gives $T = 2^{48}$ classical and $2^{36}$ quantum. Real world: WPA/WPA2-PSK and MSCHAPv2 (brute force, crack.sh), password hashes (rainbow, project-rainbowcrack), A5/1 GSM (Hellman, Barkan–Biham–Keller 2008). Practical limits: random-read IOPS, SP/EP encoding, indexing, I/O vs computation balance, OS bottlenecks.
+
+**MITM:** two independent parts. Table $E_{K_1}(P)$ for all $K_1$, compute $D_{K_2}(C)$ for all $K_2$, match. **2DES: memory $2^{56}$, time $2^{56}+2^{56} = 2^{57}$**, about single-DES security. Table not reusable (depends on $P$). About $2^{48}$ false matches per pair, so verify with a second pair. **3-DES-2** ($K_1 K_2 K_1$): $O(2^{56})$ memory, $O(2^{112})$ time.
+
+**Linear cryptanalysis** (Matsui and Yamagishi 1992): KPA. Linear equations of P, C and K bits holding with probability $\neq \tfrac12$. Linear approximation of the cipher. Data about $1/\varepsilon^2$ (DES about $2^{43}$ KP).
+**Differential cryptanalysis** (Biham and Shamir 1990, IBM 1974): CPA. Pairs with a constant difference $\Delta P$, study $\Delta C$. Data about $1/p$ (DES about $2^{47}$ CP).
+
+**Slide attack** (Biryukov and Wagner 1999): independent of the number of rounds. Requires: cipher $= F^n$ with identical $F$, $F$ weak against KPA, structure known. **Slid pair:** $P' = F(P, K)$, $C' = F(C, K)$. Data $O(2^{b/2})$ known pairs (birthday, same key!), $O(2^{b/4})$ for weak Feistel ($P_R = P'_L$, $C_R = C'_L$, sort by $P_L$ in $O(n\log n)$). Pair search $O(2^b)$. Key extraction up to $O(2^k)$ per candidate. Testing a key $O(1)$. Toy example: $K = (P'_R \ggg 1) \oplus P_L = 0110$. Prevention: more complex $F$, round-dependent key schedule. Real world: **KeeLoq** (car and door remotes, EUROCRYPT 2008).
+
+**Security level:** $n$ bits = best attack about $2^n$. Brute force gives $k$ bits. Collisions give $n/2$. 2DES gives about 57 bits. RSA-3072 is about 128 bits (structure enables factoring).
+
+**Quick numbers:** $2^{10} \approx 10^3$, $2^{56} \approx 7.2 \cdot 10^{16}$, $2^{64} \approx 1.8 \cdot 10^{19}$, $2^{128} \approx 3.4 \cdot 10^{38}$. One year is about $3.15 \cdot 10^7 \approx 2^{25}$ s.

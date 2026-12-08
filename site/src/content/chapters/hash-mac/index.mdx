@@ -1,0 +1,1117 @@
+Encryption hides *what* a message says, but it does not tell you whether the message arrived unchanged, or who sent it. This chapter is about the other half of cryptography: **integrity** (has the data been modified?), **authenticity** (who created or approved it?) and **identification** (prove who you are). The workhorses are **hash functions** (no key), **message authentication codes** – MACs (shared symmetric key) – and **authenticated encryption** (AE/AEAD), which gives confidentiality and integrity in one primitive. Digital signatures (private key) are the asymmetric counterpart and are treated in the public-key chapter; here we see how they use hashes. Along the way we meet the birthday paradox, the Merkle–Damgård and sponge constructions, length-extension and chosen-prefix collision attacks, the fall of MD5 and SHA-1, SHA-2, SHA-3/Keccak, CBC-MAC, CMAC, HMAC, and the right way to combine encryption with a MAC.
+
+## Integrity, authenticity, identification
+
+### Three goals
+
+Imagine Alice sends Bob a bank transfer order. Bob wants to know three different things:
+
+1. Was the order **changed** on the way (an amount, an account number)? – *integrity*.
+2. Did it really come from **Alice** (or someone holding Alice's key)? – *authenticity* (data-origin authentication).
+3. Is the party Bob is talking to **right now** really Alice? – *identification* (entity authentication).
+
+<Definition term="Data integrity">
+
+The property that data has not been altered in an unauthorized manner since it was created, transmitted or stored. Cryptography cannot *prevent* modification of data in transit; it lets the receiver **detect** it.
+
+</Definition>
+
+<Definition term="Data-origin authentication (message authenticity)">
+
+Assurance about **who sent or approved** a message. It implies integrity: if the message was modified, it no longer comes from the claimed source. The slides abbreviate this as *authenticity: who sent/approved*.
+
+</Definition>
+
+<Definition term="Identification (entity authentication)">
+
+A party proves its identity **by demonstrating possession of a key** (or other secret), typically in a challenge–response protocol, so that the proof is *live* (happens now) and cannot be replayed. Covered in detail in the protocols chapter.
+
+</Definition>
+
+### Tags: redundancy that can be checked
+
+All mechanisms in this chapter work the same way: the sender computes a short value from the message – a **tag** – and sends it along. The tag is *redundancy*: it carries no new information, but the receiver can recompute or verify it and detect any mismatch.
+
+<Definition term="Tag">
+
+A short value sent together with a message that allows the receiver to verify the message. Depending on how it is computed, it is a **hash** (digest), a **MAC tag**, or a **digital signature**.
+
+</Definition>
+
+How the tag is computed decides what it proves:
+
+| Tag | Key | Gives | Who can create it | Who can verify it |
+|---|---|---|---|---|
+| Hash $H(M)$ | none | integrity only (if the hash itself is delivered authentically) | anyone | anyone |
+| MAC $\mathrm{MAC}_K(M)$ | shared symmetric key $K$ | integrity + authenticity | anyone holding $K$ | anyone holding $K$ |
+| Signature $\mathrm{Sig}_{sk}(M)$ | private key $sk$ | integrity + authenticity + **non-repudiation** | only the holder of $sk$ | anyone with public key $pk$ |
+
+<Callout type="warning" title="A bare hash authenticates nothing">
+
+An attacker who modifies $M$ to $M'$ simply recomputes $H(M')$ and replaces the tag. A hash only helps if the *hash value* reaches you over a channel the attacker cannot modify (e.g. a vendor's website over HTTPS, a printed fingerprint, a signed manifest). That is why a hash alone gives *integrity only*, and only relative to a trusted reference.
+
+</Callout>
+
+<Compare title="Hash vs MAC vs digital signature" left="MAC" right="Digital signature" rows={[
+  ["Key", "One shared secret key $K$", "Key pair: private $sk$ signs, public $pk$ verifies"],
+  ["Integrity", "Yes", "Yes"],
+  ["Authenticity", "Yes – *someone holding $K$* created it", "Yes – the holder of $sk$ created it"],
+  ["Non-repudiation", "**No** – the verifier can also compute the tag", "**Yes** – only the signer can produce it; a third party (judge) can verify"],
+  ["Verification by third party", "Only if they get $K$ (then they can forge)", "Anyone with $pk$"],
+  ["Speed", "Very fast (symmetric)", "Much slower (public-key operations)"],
+  ["Examples", "HMAC-SHA256, CMAC-AES, Poly1305", "RSA-PSS, ECDSA, Ed25519"],
+]} />
+
+<KeyPoints>
+
+- **Integrity** = detect changes; **authenticity** = who sent/approved; **identification** = prove identity by key possession, live.
+- A **tag** is checkable redundancy: hash (no key), MAC (shared key), signature (private key).
+- Hash → integrity only (needs a trusted copy of the hash); MAC → integrity + authenticity; signature → also **non-repudiation**.
+- A MAC is **not** a signature: both parties hold the same key, so either could have produced the tag.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-18", "hash-mac-17", "hash-mac-32"]} />
+
+## Hash functions and their uses
+
+<Definition term="Cryptographic hash function">
+
+An efficiently computable function $H : \{0,1\}^* \to \{0,1\}^n$ that maps an input of **arbitrary length** to a **fixed-size** output of $n$ bits, called the *hash*, *digest*, *fingerprint*, *thumbprint* or *cryptographic checksum*, and that satisfies security properties (preimage, second-preimage and collision resistance, defined below). It has **no key**.
+
+</Definition>
+
+The Handbook of Applied Cryptography calls an unkeyed hash used for integrity an **MDC** (*modification detection code*) and a keyed hash a **MAC** (*message authentication code*).
+
+Because the output is short and fixed, many inputs share the same output (pigeonhole principle) – collisions **must exist**. Security is about them being **infeasible to find**.
+
+### Where hashes are used
+
+The slides list typical uses by "phase" of the data's life:
+
+| Phase | Use | Example |
+|---|---|---|
+| Before sending | **Commitment**: publish $h = H(M)$ now, reveal $M$ later; anyone checks $H(M) = h$ | lottery seed, timestamping |
+| Distribution | Compare a download with a **trusted hash** obtained over a separate channel | hash of a library/ISO on the vendor's site |
+| In transit | Paired with MAC/AEAD/signature to get authenticity + integrity | TLS with AEAD, HMAC |
+| At rest | Periodic re-hashing to **detect changes** of stored files | TPM measurements, Linux IMA |
+| Equality / IDs | **Content addressing**, deduplication: the hash is the name of the data | Git objects |
+| Prehash for signatures | Sign the short $H(M)$ instead of the long $M$ | X.509 certificates, package signatures |
+| Building block | Inside MACs, KDFs, AEAD and PRNGs | HMAC, HKDF; hashing of AD in AES-GCM/ChaCha20-Poly1305 uses polynomial hashes |
+
+<Callout type="note" title="Universal vs cryptographic hashes">
+
+AES-GCM and ChaCha20-Poly1305 use *polynomial* (universal) hash functions – GHASH and Poly1305 – that are **keyed** and only secure inside the AEAD construction. They are not collision-resistant hash functions like SHA-256; the slide lists them as examples of "hash-like building blocks".
+
+</Callout>
+
+### Hash and digital signatures
+
+Public-key signature operations are slow and work on a bounded input (e.g. RSA signs a number smaller than the modulus). So we **hash first, then sign the digest** ("hash-then-sign"):
+
+```mermaid
+flowchart LR
+  M[Message M] --> H1[Hash H]
+  H1 --> S["Sign with private key: E(PR_a, H(M))"]
+  M --> C[Send M and signature]
+  S --> C
+  C --> V1["Receiver: H(M)"]
+  C --> V2["Receiver: D(PU_a, sig)"]
+  V1 --> CMP{Compare}
+  V2 --> CMP
+```
+
+The receiver hashes the received $M$, "decrypts" the signature with the sender's public key $PU_a$ and compares. (The slide's "encrypt the hash with the private key" picture is a textbook simplification of RSA signatures; real schemes add padding such as PSS.)
+
+The consequence is crucial: **the signature is bound to $H(M)$, not to $M$.** Anyone who finds another $M'$ with $H(M') = H(M)$ can transfer the signature to $M'$. This is exactly why signatures need strong hash properties.
+
+<KeyPoints>
+
+- Hash: arbitrary-length input → fixed $n$-bit digest, no key; collisions exist but must be infeasible to find.
+- Uses: commitments, download verification, change detection at rest, content addressing (Git), prehash for signatures, building block for HMAC/HKDF.
+- Hash-then-sign: the signature covers $H(M)$, so finding $M'$ with the same hash transfers the signature.
+
+</KeyPoints>
+
+## Security properties of hashes
+
+There are three classical properties. Learn the precise definitions *and* the attack each one prevents – the exam asks both.
+
+<Definition term="Preimage resistance (one-wayness)">
+
+Computing $h = H(x)$ from $x$ is easy, but given an output $h$ (for which no preimage is known), it is computationally infeasible to find **any** $x$ with $H(x) = h$.
+Generic attack: try random inputs – about $2^n$ evaluations for an $n$-bit hash.
+
+</Definition>
+
+<Definition term="Second-preimage resistance (weak collision resistance)">
+
+Given a **fixed** input $x$, it is computationally infeasible to find $y \ne x$ with $H(y) = H(x)$.
+Generic attack: about $2^n$ evaluations.
+
+</Definition>
+
+<Definition term="Collision resistance (strong collision resistance)">
+
+It is computationally infeasible to find **any** pair $x \ne y$ with $H(x) = H(y)$. The attacker chooses **both** inputs freely.
+Generic attack: birthday attack, about $2^{n/2}$ evaluations.
+
+</Definition>
+
+The difference between second preimage and collision is *who chooses the first message*. In a second-preimage attack the first message is given and fixed (e.g. a document someone else already signed). In a collision attack the attacker crafts both messages, which is much easier (square root of the work) – hence "weak" vs "strong" collision resistance.
+
+<Compare title="Second-preimage vs collision resistance" left="Second-preimage (weak CR)" right="Collision (strong CR)" rows={[
+  ["Attacker's task", "Given fixed $x$, find $y \\ne x$, $H(y)=H(x)$", "Find any $x \\ne y$ with $H(x)=H(y)$"],
+  ["Who picks the first message", "Someone else (fixed in advance)", "The attacker"],
+  ["Generic cost ($n$-bit hash)", "$\\approx 2^n$", "$\\approx 2^{n/2}$ (birthday)"],
+  ["Typical attack (slides)", "Swap an already-signed document for a variant, e.g. change the beneficiary of a gift from B to C", "Sign-then-swap twin documents: prepare two colliding contracts, get the benign one signed, claim the other (double sale)"],
+  ["Implied by the other?", "Implied by collision resistance", "Stronger property"],
+]} />
+
+### What each property protects against
+
+- **Preimage resistance** – attack on one-wayness: from a published $h$ recover/construct a matching message. Slides: *fake commitment or timestamp* (open a published commitment to a message you choose afterwards); also learning a secret from its hash.
+- **Second-preimage resistance** – an attacker who sees a signed or trusted-hashed document $x$ produces a different document $y$ with the same hash; the existing signature/hash then "validates" $y$.
+- **Collision resistance** – the attacker prepares *two* documents in advance (e.g. "I sell my car for 10 000" and "for 100"), gets the victim to sign one, and later presents the other with the same signature.
+
+<Callout type="exam" title="Property requirements – which application needs what">
+
+A frequent question is "why is collision resistance needed for X?" Answer with the attack: *who chooses the messages?*
+
+- **Signatures on documents the attacker can influence** (contracts, certificates issued by a CA for a customer's request): **collision resistance**, otherwise sign-then-swap twin documents.
+- **Verifying a file against a trusted hash produced by an honest party**: **second-preimage resistance** suffices (the attacker cannot choose the original).
+- **Commitments**: *binding* needs **collision resistance** (the committer chooses both messages and must not be able to open to two values); *hiding* needs preimage resistance and enough input entropy (add a random nonce).
+- **Password storage, one-way key derivation**: **preimage resistance** (plus salt and slowness, see below).
+
+</Callout>
+
+### Relations between the properties
+
+- **Collision resistance ⇒ second-preimage resistance.** If you could find second preimages, pick any $x$, find $y$ – that is a collision. So CR is the stronger property.
+- **Collision resistance does not in general imply preimage resistance.** The Handbook gives an artificial counterexample (below). For hash functions that compress a lot, CR practically implies one-wayness.
+- The Handbook names two classes: **OWHF** (one-way hash function: preimage + second-preimage resistant) and **CRHF** (collision-resistant hash function: second-preimage + collision resistant).
+
+<Deep title="Handbook counterexample: collision-resistant but not one-way">
+
+Let $g$ be a collision-resistant hash with $n$-bit output. Define
+
+$$
+h(x) = \begin{cases} 1 \,\|\, x & \text{if } |x| = n \\ 0 \,\|\, g(x) & \text{otherwise} \end{cases}
+$$
+
+$h$ is collision-resistant (a collision would be a collision of $g$, because outputs starting with 1 are injective). But for every output starting with 1 a preimage is read off directly – $h$ is not one-way on those outputs. The lesson: properties must be stated and checked separately.
+
+</Deep>
+
+<KeyPoints>
+
+- Preimage: given $h$, find $x$ – cost $2^n$. Second preimage: given $x$, find $y \ne x$ – cost $2^n$. Collision: find any pair – cost $2^{n/2}$.
+- Weak collision resistance = second-preimage resistance; strong = collision resistance.
+- CR ⇒ second-preimage resistance; CR does not generally imply one-wayness.
+- Signatures on attacker-influenced data need **collision resistance**; verification against an honest trusted hash needs second-preimage resistance; commitments need CR (binding) and one-wayness (hiding).
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-01", "hash-mac-02", "hash-mac-03", "hash-mac-30"]} />
+
+## Birthday paradox
+
+### Intuition
+
+How many people must be in a room for two of them to share a birthday with probability 50 %? Only **23**, although there are 365 days. The reason: a collision can occur between *any pair*, and $k$ people form $k(k-1)/2 \approx k^2/2$ pairs. With 23 people there are 253 pairs, each colliding with probability $1/365$.
+
+For hashes: after evaluating $H$ on $k$ random inputs, there are $\approx k^2/2$ pairs, each colliding with probability $1/N$ where $N = 2^n$. When $k \approx \sqrt N$, the number of pairs ≈ $N/2$ – comparable to the size of the whole output space, so a collision becomes likely.
+
+<Formula title="Birthday bound">
+
+$$
+p \approx 1 - e^{-k^2/(2N)}, \qquad N = 2^n
+$$
+
+For $k = c\sqrt N$: $p = 1 - e^{-c^2/2}$, i.e. $c = 1 \to 39\%$, $c = 2 \to 86\%$, $c = 3 \to 99\%$.
+50 % is reached at $k \approx \sqrt{2\ln 2}\,\sqrt N \approx 1.18\sqrt N$.
+A collision on an $n$-bit hash therefore costs about $2^{n/2}$ evaluations.
+
+</Formula>
+
+<Callout type="example" title="Worked examples">
+
+- **Birthdays:** $N = 365$, $k = 23$: using $k(k-1)/2N = 506/730 = 0.693$, $p \approx 1 - e^{-0.693} = 0.50$.
+- **64-bit hash, $k = 2^{32}$ inputs:** $k^2/2N = 2^{64}/2^{65} = 0.5$, so $p = 1 - e^{-0.5} \approx 0.39$.
+- **128-bit hash (MD5 size):** collision after $\approx 2^{64}$ tries – **feasible** today (the slides' warning).
+- **SHA-1 (160 bits):** generic collision $2^{80}$; **SHA-256:** $2^{128}$ – infeasible.
+
+</Callout>
+
+<Callout type="note" title="Slide numbers">
+
+The slide lists $p = 36\%, 86\%, 100\%$ for $c = 1, 2, 3$. Evaluating the slide's own formula gives $1 - e^{-0.5} = 39.3\%$, $1 - e^{-2} = 86.5\%$ and $1 - e^{-4.5} = 98.9\%$. Use the formula; the message (≈ $\sqrt N$ tries give a good chance, a few times $\sqrt N$ make it almost certain) is the same.
+
+</Callout>
+
+<BirthdayCalculator />
+
+### Design rule and security levels
+
+<Formula title="Security level of a hash">
+
+$$
+\text{collision security} \approx \tfrac{n}{2}\ \text{bits}, \qquad \text{(second-)preimage security} \approx n\ \text{bits}
+$$
+
+To get $s$-bit collision security, choose $n \ge 2s$. For 128-bit security → a 256-bit hash (SHA-256, SHA3-256).
+
+</Formula>
+
+The same bound applies to anything random of $n$ bits: random nonces/IVs (a 64-bit random nonce repeats after about $2^{32}$ messages), truncated MAC tags in some attacks, and internal chaining states of iterated MACs.
+
+<Callout type="exam" title="Typical calculation">
+
+"What output length is needed for 112-bit (128-bit) collision security?" → $2 \times 112 = 224$ bits (SHA-224); $2 \times 128 = 256$ bits. "How much work for a generic collision on SHA-1?" → $2^{160/2} = 2^{80}$.
+
+</Callout>
+
+<KeyPoints>
+
+- $p \approx 1 - e^{-k^2/2N}$; collisions come from **pairs** ($\sim k^2/2$), so $k \approx \sqrt N = 2^{n/2}$ suffices.
+- Collision security = $n/2$ bits; preimage = $n$ bits. Choose $n$ so that $2^{n/2}$ is infeasible.
+- 128-bit hashes give only $\approx 2^{64}$ collision security – feasible.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-04", "hash-mac-05", "hash-mac-23", "hash-mac-37"]} />
+
+## How hashes are built
+
+### Iterated processing
+
+A hash must process inputs of any length – far more than fits in memory. All practical designs process the message **block by block** with a fixed-size internal state:
+
+1. **Pad:** split $M$ into blocks of $b$ bits and add padding (optionally encoding the message length).
+2. **Init:** load fixed constants – the IV – into the state $h_0$ (also written $CV_0$, chaining variable).
+3. **Compress:** $h_i = F(h_{i-1}, M_i)$, where $F$ is the **compression function** mapping $n + b$ bits to $n$ bits.
+4. **Repeat** for all blocks. Huge messages can be streamed in parts that fit memory.
+5. **Finalize:** apply final steps and output the fixed-size digest.
+
+<Definition term="Compression function">
+
+A fixed-input-length function $F : \{0,1\}^n \times \{0,1\}^b \to \{0,1\}^n$ that takes the current chaining value and one message block and returns the next chaining value. It is the core that an iterated hash repeats.
+
+</Definition>
+
+### Merkle–Damgård construction
+
+<Definition term="Merkle–Damgård (MD) construction">
+
+An iterated hash: pad $M$ to a multiple of the block size **including the encoded message length** (MD-strengthening), set $h_0 = IV$, compute $h_i = F(h_{i-1}, M_i)$ for each block, and output the last chaining value $h_L$ (possibly truncated) as $H(M)$. Used by MD5, SHA-1, SHA-256 and SHA-512.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  IV["IV = h0"] --> F1[F]
+  M1[M1] --> F1
+  F1 -->|h1| F2[F]
+  M2[M2] --> F2
+  F2 -->|h2| F3[F]
+  M3["M_L incl. padding and length"] --> F3
+  F3 --> OUT["H(M) = h_L"]
+```
+
+<Definition term="MD-strengthening">
+
+Padding that appends the **length of the original message** to the last block. With it, a collision of the full hash implies a collision of the compression function – the basis of the Merkle–Damgård security proof.
+
+</Definition>
+
+**Example – SHA-256 / SHA-512 padding.** Append a single 1 bit, then zeros, then the message length as a 64-bit (SHA-256) or 128-bit (SHA-512) integer, so that the total is a multiple of 512 (SHA-256) or 1024 (SHA-512) bits.
+
+<Formula title="Number of SHA-256 blocks">
+
+$$
+\text{blocks} = \left\lceil \frac{L + 1 + 64}{512} \right\rceil \quad (L = \text{message length in bits})
+$$
+
+Example: a 55-byte message ($L = 440$): $440 + 65 = 505 \le 512$ → **1 block**. A 56-byte message ($L = 448$): $513$ → **2 blocks**. For SHA-512 use $L + 1 + 128$ and 1024.
+
+</Formula>
+
+### Hash vs compression function: what propagates
+
+Designers analyse the small compression function $F$ and want properties to carry over to the whole hash $H$:
+
+- **Collision resistance of $F$ → collision resistance of $H$** – *under conditions*: for Merkle–Damgård it **provably propagates with MD-strengthening** (the Merkle–Damgård theorem). Proof idea: given a collision $H(M) = H(M')$, walk backwards through the chain; since the last blocks contain the lengths, at some step the inputs to $F$ differ but outputs agree – a collision of $F$.
+- **Second-preimage resistance** of $H$ follows from collision resistance.
+- **One-wayness of $F$ → one-wayness of $H$** is **not guaranteed**; preimage resistance requires additional assumptions.
+- MD is **vulnerable to length extension** (next section), because the output *is* the full internal state.
+
+### Sponge construction
+
+<Definition term="Sponge construction">
+
+A hash built from a fixed **permutation** $f$ on a state of $b$ bits, split into the **rate** $r$ (the part that interacts with input/output) and the **capacity** $c$ (never directly read or written), $b = r + c$. **Absorb:** XOR each $r$-bit message block into the rate part and apply $f$. **Squeeze:** output $r$ bits of the state, apply $f$, repeat until enough output is produced. Used by SHA-3/Keccak.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  S0["state 0 = r bits plus c bits"] --> X1["XOR P1 into rate"]
+  X1 --> P1[f]
+  P1 --> X2["XOR P2 into rate"]
+  X2 --> P2[f]
+  P2 --> Z0["squeeze: output r bits"]
+  Z0 --> P3[f]
+  P3 --> Z1["output next r bits"]
+```
+
+- The **capacity** is the security parameter: generic security is about $c/2$ bits. The hidden $c$ bits are what an attacker never sees or controls.
+- **Duplex** mode: alternate absorbing and squeezing on the same state (absorb between squeezes) – used for authenticated encryption (e.g. Ascon) and reseedable PRNGs.
+- The sponge is **indifferentiable from a random oracle** (assuming $f$ is a random permutation), which covers preimage, second-preimage and collision resistance up to the capacity bound.
+- It **resists classical length extension**: the output never reveals the capacity part, so an attacker cannot resume hashing from a digest.
+
+<Compare title="Merkle–Damgård vs sponge" left="Merkle–Damgård" right="Sponge" rows={[
+  ["Core primitive", "Compression function $F(h, M_i)$, often block-cipher-like with feed-forward", "Fixed permutation $f$ on a large state"],
+  ["State vs output", "State = output (e.g. 256 bits for SHA-256)", "State $b = r + c$ much larger than output (1600 bits in Keccak)"],
+  ["Padding", "Includes message length (MD-strengthening)", "pad10*1 (plus domain-separation bits); no length needed"],
+  ["Security proof", "CR of $F$ ⇒ CR of $H$", "Indifferentiable from random oracle up to $\\approx 2^{c/2}$"],
+  ["Length extension", "**Vulnerable**", "**Resistant** (capacity never output)"],
+  ["Output length", "Fixed", "Arbitrary (XOF possible)"],
+  ["Examples", "MD5, SHA-1, SHA-256, SHA-512", "SHA-3, SHAKE, Ascon-Hash"],
+]} />
+
+### Other designs
+
+**Block-cipher-based hashes.** The compression function is built from a block cipher $E$. Three classic single-block-length schemes (Handbook §9.4):
+
+| Scheme | Compression function |
+|---|---|
+| Davies–Meyer | $H_i = E_{M_i}(H_{i-1}) \oplus H_{i-1}$ (message block is the key) |
+| Matyas–Meyer–Oseas | $H_i = E_{g(H_{i-1})}(M_i) \oplus M_i$ |
+| Miyaguchi–Preneel | $H_i = E_{g(H_{i-1})}(M_i) \oplus M_i \oplus H_{i-1}$ |
+
+($g$ maps the chaining value to a key.) The XOR "feed-forward" is essential: without it, the block cipher could simply be inverted and the hash would not be one-way. SHA-1 and SHA-2 compression functions are Davies–Meyer-like (a dedicated block cipher with feed-forward by word-wise addition, as the SHA-512 figure shows: "word-by-word addition mod $2^{64}$").
+
+**Whirlpool** is the slides' example of a block-cipher hash: Miyaguchi–Preneel around an AES-like cipher (details below).
+
+**Tree / parallel modes** (BLAKE3, NIST ParallelHash): the message is split into chunks hashed independently and combined in a tree. This gives parallel processing and high throughput, and **tree structures support efficient Merkle proofs** (prove a chunk belongs to the whole with only a logarithmic number of hashes).
+
+<Definition term="Merkle tree (hash tree)">
+
+A binary tree whose leaves are hashes of data blocks and each inner node is the hash of its children. The root authenticates all blocks; membership of one block is proven with the $\log_2$ (number of blocks) sibling hashes on its path.
+
+</Definition>
+
+<KeyPoints>
+
+- Iterated hash: pad → IV → compress $h_i = F(h_{i-1}, M_i)$ → finalize.
+- Merkle–Damgård with length padding (MD-strengthening): CR of $F$ ⇒ CR of $H$; one-wayness does not automatically propagate; vulnerable to length extension.
+- Sponge: state $b = r + c$, absorb/squeeze, security $\approx c/2$, random-oracle-like, no length extension, arbitrary output length; duplex for AE.
+- Block-cipher-based: Davies–Meyer, Matyas–Meyer–Oseas, Miyaguchi–Preneel (Whirlpool). Tree modes: BLAKE3, ParallelHash, Merkle proofs.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-06", "hash-mac-08", "hash-mac-38"]} />
+
+## Attacks on hash constructions
+
+### Length-extension attack
+
+In Merkle–Damgård, the digest **is** the final chaining value. Whoever knows $H(M)$ knows the internal state after processing $M \,\|\, \mathrm{pad}(M)$ and can continue hashing more blocks – without knowing $M$ (only its length).
+
+<Definition term="Length-extension attack">
+
+Given $H(M)$ and the length of $M$ (but not $M$ itself), an attacker computes $H(M \,\|\, \mathrm{pad}(M) \,\|\, M')$ for any chosen suffix $M'$, by using $H(M)$ as the starting chaining value. Applies to Merkle–Damgård hashes that output their full state (MD5, SHA-1, SHA-256, SHA-512).
+
+</Definition>
+
+```mermaid
+flowchart LR
+  subgraph KNOWN["Known to attacker"]
+    T["tag t = H(K||M) = state after pad"]
+  end
+  T -->|"used as chaining value"| F1["F"]
+  MP["suffix M'"] --> F1
+  F1 --> T2["valid tag for M||pad||M'"]
+```
+
+The lab below runs this attack on a toy Merkle–Damgård hash and then tries the same attack on HMAC built from that hash.
+
+<LengthExtensionLab />
+
+**Why it matters:** the naive MAC $t = H(K \,\|\, M)$ ("secret-prefix MAC") is broken. From a valid pair $(M, t)$ the attacker forges a valid tag for $M \,\|\, \mathrm{pad} \,\|\, M'$, e.g. a request `amount=10` becomes `amount=10<padding>&amount=1000`.
+
+<Callout type="history" title="Flickr API, 2009">
+
+Flickr signed API requests as `MD5(secret || parameters)`. Thai Duong and Juliano Rizzo showed that length extension lets an attacker append parameters to a signed request and compute a valid signature without the secret. The fix is HMAC.
+
+</Callout>
+
+Not vulnerable: SHA-3/SHAKE (sponge), BLAKE2/BLAKE3, HMAC, and truncated SHA-2 variants that hide enough of the state (SHA-384, SHA-512/256).
+
+### Collision extension in Merkle–Damgård
+
+Once two messages $M \ne M'$ of the same length collide in the internal state, the state stays equal for any common continuation:
+
+$$
+H(M) = H(M') \;\Rightarrow\; H(M \,\|\, B) = H(M' \,\|\, B) \text{ for arbitrary } B
+$$
+
+(precisely: for block-aligned equal-length messages, or with $\mathrm{pad}(M)$ inserted). Practical collisions are such internal collisions, so **one collision yields unlimited colliding pairs** with arbitrary common suffix. This is how two meaningful files (PDFs, executables) with the same hash are built: the colliding blocks are hidden in the file and a common suffix contains both "versions" of the content, the visible one selected by the colliding bytes.
+
+### Identical-prefix vs chosen-prefix collisions
+
+<Definition term="Identical-prefix collision">
+
+Given one prefix $P$, find two different suffixes $G \ne G'$ with $H(P \,\|\, G) = H(P \,\|\, G')$. Example: SHAttered (SHA-1, 2017).
+
+</Definition>
+
+<Definition term="Chosen-prefix collision">
+
+Given **two different, attacker-chosen prefixes** $P \ne P'$, find suffixes $G, G'$ such that $H(P \,\|\, G) = H(P' \,\|\, G')$. Much more powerful: the two messages can have completely different meaningful content (e.g. two certificates with different names or keys). Typically used in practical attacks, e.g. $\mathrm{MD5}(P \,\|\, G) = \mathrm{MD5}(P' \,\|\, G')$.
+
+</Definition>
+
+<Compare title="Identical-prefix vs chosen-prefix collision" left="Identical-prefix" right="Chosen-prefix" rows={[
+  ["Prefixes", "Same prefix $P$ for both messages", "Two different prefixes $P$, $P'$ chosen by the attacker"],
+  ["Freedom", "Only the collision blocks differ (plus common suffix tricks)", "Messages can be arbitrarily different before the collision blocks"],
+  ["Cost (SHA-1)", "$\\approx 2^{63.1}$ (SHAttered 2017)", "$\\approx 2^{63.4}$ (Shambles 2020)"],
+  ["Real-world abuse", "Colliding PDFs", "Rogue CA certificate (MD5, 2008), Flame malware (MD5, 2012), PGP key-certification forgery (SHA-1, 2020)"],
+]} />
+
+<Callout type="note" title="Slide note">
+
+The slide writes "SHA1 collision on next slide G=G". The SHAttered collision is the *identical-prefix* case: both PDFs share the same prefix ($P = P'$), and only the collision blocks differ.
+
+</Callout>
+
+<Timeline items={[
+  { year: "2004", title: "MD5 collisions", text: "Wang et al. publish practical collisions for MD5 (and MD4, RIPEMD, HAVAL-128). MD5 collisions now take seconds on a laptop." },
+  { year: "2005", title: "SHA-1 theoretical break", text: "Wang, Yin, Yu: SHA-1 collisions in fewer than $2^{69}$ operations instead of generic $2^{80}$." },
+  { year: "2008", title: "Rogue CA certificate", text: "MD5 chosen-prefix collision used to obtain a certificate that could act as an intermediate CA, accepted by browsers." },
+  { year: "2012", title: "Flame malware", text: "Used an MD5 chosen-prefix collision to forge a Microsoft code-signing certificate and spread via Windows Update." },
+  { year: "2017", title: "SHAttered", text: "CWI Amsterdam + Google (Stevens, Bursztein, Karpman, Albertini, Markov): first actual SHA-1 collision, two different PDFs, $\\approx 2^{63.1}$ SHA-1 computations." },
+  { year: "2020", title: "SHA-1 is a Shambles", text: "Leurent and Peyrin: practical SHA-1 **chosen-prefix** collision ($\\approx 2^{63.4}$), demonstrated against PGP/GnuPG web-of-trust key certification." },
+]} />
+
+### Countermeasures
+
+- Use **properly designed, domain-separated constructions** – never ad-hoc `H(key || msg)`; use HMAC, HKDF, KMAC; give different uses different labels/prefixes so outputs from one context cannot be reused in another.
+- Use **sponge designs** (SHA-3) or hashes without length extension where it matters; use **AEAD** when you need authentication of encrypted data.
+- Retire broken hashes (MD5, SHA-1) for signatures and certificates.
+
+<Deep title="More generic weaknesses of Merkle–Damgård">
+
+- **Joux multicollisions (2004):** finding $2^t$ messages that all collide costs only about $t \cdot 2^{n/2}$, not much more than one collision. Consequence: concatenating two hashes $H_1(M) \,\|\, H_2(M)$ is barely stronger than the stronger of the two.
+- **Long-message second preimages (Kelsey–Schneier, 2005):** for a target of $2^k$ blocks, a second preimage costs roughly $2^{n-k}$ instead of $2^n$ – second-preimage security of MD degrades for very long messages.
+
+</Deep>
+
+<KeyPoints>
+
+- Length extension: from $H(M)$ and $|M|$ compute $H(M \,\|\, \mathrm{pad} \,\|\, M')$; breaks $H(K \,\|\, M)$ MACs with MD hashes. Fix: HMAC, SHA-3, KMAC.
+- MD collisions extend: equal internal state + any common suffix $B$ stays colliding.
+- Chosen-prefix collisions ($P \ne P'$) are what real attacks need: rogue CA (MD5), Flame (MD5), Shambles (SHA-1).
+- Countermeasures: domain-separated standard constructions, sponge hashes, AEAD.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-07", "hash-mac-10", "hash-mac-42", "hash-mac-47"]} />
+
+## Hash function standards
+
+### MD5 and SHA-1
+
+**MD5** (Rivest, RFC 1321, 1992): Merkle–Damgård, 512-bit blocks, **128-bit** output. Generic collision cost only $2^{64}$, practical collisions since 2004 – totally broken for collision resistance. Must not be used for signatures or certificates.
+
+**SHA-1** – the facts from the slides:
+
+- Designed by **NIST and NSA in 1993** (that version is now called SHA-0), **revised in 1995** as SHA-1 (FIPS 180-1; also RFC 3174). Hash for the U.S. **DSA** signature standard.
+- **160-bit output**, 512-bit blocks, 80 steps; MD4-style lineage with tweaks.
+- Attacks published since **2005**; **not recommended for new use**.
+- **2005:** theoretical collision attack under $2^{69}$ (Wang et al.).
+- **2017: SHAttered** – first full collision, $\approx 2^{63.1}$ SHA-1 computations.
+- **2020: "SHA-1 is a Shambles"** – chosen-prefix collision, $\approx 2^{63.4}$ SHA-1 computations.
+
+<Callout type="example" title="How much faster than brute force?">
+
+Generic collision on SHA-1: $2^{80}$. SHAttered: $2^{63.1}$. Speed-up $= 2^{80 - 63.1} = 2^{16.9} \approx 1.2 \times 10^5$ times. That is why "160 bits" no longer means "80-bit security" for SHA-1.
+
+</Callout>
+
+### SHA-2 family
+
+- **FIPS 180-2 (2002)** introduced **SHA-256, SHA-384, SHA-512**; **SHA-224** was added in 2004 (slides: draft FIPS 180-3). Later FIPS 180-4 added the truncated variants SHA-512/224 and SHA-512/256.
+- Two families by word size:
+
+| Family | Variants | Word | Block | Rounds | Length field |
+|---|---|---|---|---|---|
+| 32-bit | SHA-224, SHA-256 | 32 bits | 512 bits | 64 | 64 bits |
+| 64-bit | SHA-384, SHA-512 | 64 bits | 1024 bits | 80 | 128 bits |
+
+- SHA-224 and SHA-384 are truncated versions (different IVs) of SHA-256 and SHA-512.
+- **Similar structure to SHA-1** (Merkle–Damgård, similar padding and constants) but **much higher security**: improved round functions and message expansion. No practical attack on full SHA-2 is known.
+- Picked for long-term compatibility with modern crypto (security levels 112–256 bits match AES, ECC).
+- Still Merkle–Damgård ⇒ **length extension applies** to SHA-256 and SHA-512.
+
+**SHA-512 overview (slide figure):** the message plus padding ($1$, then zeros, then 128-bit length $L$) is split into $N$ blocks of 1024 bits; starting from a 512-bit IV $H_0$, each block goes through $F$ and the result is added word-by-word mod $2^{64}$ to the previous chaining value (feed-forward); $H_N$ is the hash.
+
+### Whirlpool
+
+- Designed in the EU **NESSIE** project (Barreto, Rijmen); 512-bit digest.
+- **Miyaguchi–Preneel** construction: $H_i = E(H_{i-1}, M_i) \oplus M_i \oplus H_{i-1}$, where $E$ is a dedicated **AES-like** block cipher keyed by $H_{i-1}$.
+- **Wide state** (512-bit block and digest) → higher collision margin; speed comparable to SHA-2.
+- Differences from AES: **8×8-byte state**, new S-box and mixing matrix, different polynomial, **10 rounds** with heavier mixing. The key schedule (KSA) uses the same round function, so each block costs about two cipher computations – roughly 2× slower per round than plain encryption.
+
+### SHA-3 and Keccak
+
+**Why a new hash** if SHA-2 was not broken? After the 2004–2005 attacks on MD5 and SHA-1, which share design ideas with SHA-2, NIST wanted:
+
+- **diversity** – an independent design that would survive a future attack on SHA-2;
+- **no length extension** – an additional security benefit.
+
+**Process:** open competition **2008–2012**. 64 submissions → **51** accepted to Round 1 → **14** in Round 2 (tweaks allowed) → **5 finalists** (BLAKE, Grøstl, JH, Keccak, Skein; announced December 2010) → **Keccak** wins in **2012** → standardized as **FIPS 202 in 2015**. In the same period NIST told agencies to stop using SHA-1 (for signatures) **after 2010**.
+
+<Definition term="Keccak / SHA-3">
+
+The sponge-based hash family by Bertoni, Daemen, Peeters and Van Assche, standardized in FIPS 202 as SHA3-224/256/384/512 and the XOFs SHAKE128/256. It uses the permutation Keccak-f[1600] on a 1600-bit state ($5 \times 5$ lanes of 64 bits), $b = 1600 = r + c$.
+
+</Definition>
+
+<Definition term="XOF (extendable-output function)">
+
+A hash-like function whose output length can be chosen arbitrarily: the sponge keeps squeezing as long as needed. FIPS 202 defines **SHAKE128** and **SHAKE256**. Great for KDFs, PRNG streams, mask generation and deriving many keys.
+
+</Definition>
+
+| Function | Output $d$ | Rate $r$ | Capacity $c$ | Collision | Preimage |
+|---|---|---|---|---|---|
+| SHA3-224 | 224 | 1152 | 448 | $2^{112}$ | $2^{224}$ |
+| SHA3-256 | 256 | 1088 | 512 | $2^{128}$ | $2^{256}$ |
+| SHA3-384 | 384 | 832 | 768 | $2^{192}$ | $2^{384}$ |
+| SHA3-512 | 512 | 576 | 1024 | $2^{256}$ | $2^{512}$ |
+| SHAKE128 | any | 1344 | 256 | $\min(2^{d/2}, 2^{128})$ | $\min(2^{d}, 2^{128})$ |
+| SHAKE256 | any | 1088 | 512 | $\min(2^{d/2}, 2^{256})$ | $\min(2^{d}, 2^{256})$ |
+
+For SHA-3 NIST chose $c = 2d$, so the capacity bound $c/2 = d$ never limits preimage security below the output size.
+
+<Formula title="Sponge parameters and generic security">
+
+$$
+b = r + c = 1600, \qquad \text{security} \approx \min\!\left(\tfrac{d}{2}, \tfrac{c}{2}\right) \text{ (collision)}, \quad \min\!\left(d, \tfrac{c}{2}\right) \text{ (preimage)}
+$$
+
+SHA3-256: $c = 512$ → $r = 1600 - 512 = 1088$ bits $= 136$ bytes absorbed per permutation call; collision $\sim 2^{128}$, preimage $\sim 2^{256}$ (slides: "security ≈ $c/2$ bits").
+
+</Formula>
+
+**Sponge model:** absorb → permute → squeeze; duplex allows absorbing between squeezes.
+
+**Keccak-f[1600] permutation – 24 rounds**, each of five steps:
+
+| Step | Effect |
+|---|---|
+| θ (theta) | column **parity** mixing (XOR of column parities into neighbours) – diffusion |
+| ρ (rho) | **rotates** bits within each lane |
+| π (pi) | **permutes** the positions of lanes |
+| χ (chi) | the only **non-linear** step: AND/NOT/XOR along rows |
+| ι (iota) | XORs a **round constant** (breaks symmetry between rounds) |
+
+- Only word operations: **XOR, AND, NOT, ROT**; cost dominated by χ and the θ parity updates.
+- **No tables** (no S-box lookups), bit-slicing friendly, design allows parallel instructions; in hardware it is very fast, often faster than SHA-2.
+
+**Security of Keccak (slides):**
+
+- Generic strength ≈ $c/2$ bits: SHA3-256 → collision $\sim 2^{128}$, preimage $\sim 2^{256}$.
+- Reduced-round cryptanalysis: **collisions practical up to ~5 rounds**, 6 rounds near $\sim 2^{50}$ work; **preimages up to ~8 rounds** near generic bounds – far from the full 24 rounds.
+- Side channels: no table lookups → **constant-time friendly**, resistant to timing and cache attacks; **DPA** (power analysis) still needs countermeasures (e.g. masking) when a key is processed (KMAC).
+
+<Callout type="tip" title="Keyed SHA-3">
+
+Because the sponge has no length extension, the simple prefix MAC $H(K \,\|\, M)$ **is secure for SHA-3**. NIST standardizes it as **KMAC** (SP 800-185, together with cSHAKE, TupleHash, ParallelHash).
+
+</Callout>
+
+### BLAKE2 and BLAKE3
+
+- **BLAKE** was a SHA-3 finalist. **BLAKE2** (2012, RFC 7693) is a faster derivative, widely used in software (e.g. Argon2, WireGuard); it has a built-in keyed mode and no length extension.
+- **BLAKE3** (2020): built on a reduced-round BLAKE2s compression function, hashes 1 KiB chunks as leaves of a **Merkle tree** → unlimited parallelism (SIMD, multiple cores), very high throughput, plus built-in keyed (MAC) mode, KDF mode and XOF output, and support for verified streaming.
+
+<Compare title="SHA-2 vs SHA-3" left="SHA-2" right="SHA-3" rows={[
+  ["Construction", "Merkle–Damgård + Davies–Meyer-like compression", "Sponge with Keccak-f[1600] permutation"],
+  ["Length extension", "Yes (SHA-256, SHA-512)", "No"],
+  ["Origin", "NIST/NSA design (2002)", "Open competition, Keccak (2012), FIPS 202 (2015)"],
+  ["Operations", "Modular addition, rotations, Boolean functions", "XOR, AND, NOT, rotations only"],
+  ["Variable output", "No (fixed sizes)", "Yes via SHAKE (XOF)"],
+  ["Status", "Secure, most widely used", "Secure; diversity backup, no length extension"],
+]} />
+
+<KeyPoints>
+
+- MD5 (128 bits) and SHA-1 (160 bits) are broken for collisions: SHA-1 2005 $\lt 2^{69}$, SHAttered 2017 $2^{63.1}$, Shambles 2020 chosen-prefix $2^{63.4}$.
+- SHA-2 (FIPS 180-2, 2002): SHA-224/256 = 32-bit words, 512-bit blocks, 64 rounds; SHA-384/512 = 64-bit words, 1024-bit blocks, 80 rounds. Secure, but length-extendable.
+- Whirlpool: NESSIE, Miyaguchi–Preneel + AES-like cipher, 8×8-byte state, 10 rounds, 512 bits.
+- SHA-3: competition 2008–2012 (64 → 51 → 14 → 5), Keccak, FIPS 202 (2015); sponge $b = 1600 = r + c$, SHA3-256 $r = 1088$, $c = 512$; 24 rounds θ ρ π χ ι; SHAKE = XOF.
+- BLAKE3: tree hash, parallel, keyed/XOF modes.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-09", "hash-mac-19", "hash-mac-20", "hash-mac-46", "hash-mac-48"]} />
+
+## Message authentication
+
+### Goals and tools
+
+The goals of message authentication are **integrity of the message** and **origin authentication**. Tools:
+
+- **Encryption** – generally **insufficient** (see below);
+- **Message authentication code (MAC)** – symmetric;
+- **Digital signatures** – asymmetric;
+- **Authenticated encryption (AE/AEAD)** – confidentiality and authentication together.
+
+### Why encryption alone is not authentication
+
+A tempting idea: add simple redundancy (a checksum) and encrypt:
+
+$$
+M^* = PT \,\|\, \mathrm{CRC32}(PT), \qquad CT = \mathrm{Enc}_K(IV, M^*)
+$$
+
+The receiver decrypts and checks the checksum. Problems:
+
+- **CRC32 is linear** over XOR: $\mathrm{CRC}(x \oplus \Delta) = \mathrm{CRC}(x) \oplus \mathrm{CRC}(\Delta) \oplus \mathrm{CRC}(0)$ (for equal lengths). It is designed to catch random transmission errors, not malicious changes.
+- **CTR mode and stream ciphers are malleable**: flipping ciphertext bit $i$ flips plaintext bit $i$. An attacker XORs $\Delta$ into the plaintext part *and* the matching correction into the encrypted CRC – without knowing the key or plaintext. The check passes.
+- **CBC is also malleable** (flipping a bit of $C_{i-1}$ flips the same bit of $P_i$, garbling $P_{i-1}$), and decrypt-then-check designs open the door to **padding-oracle attacks**.
+- Using a **strong hash** instead of CRC does not make sense either: without a key, an attacker who knows (or guesses) the plaintext can still replace it and recompute the hash; and if you want a keyed hash, use the proper construction – **HMAC**.
+
+<Callout type="history" title="WEP">
+
+The original Wi-Fi protection WEP did exactly this: RC4 stream cipher over $PT \,\|\, \mathrm{CRC32}(PT)$. Attackers could modify packets and fix the CRC, and use such modifications as oracles to decrypt traffic. Its successors use real MACs/AEAD (WPA2: AES-CCM).
+
+</Callout>
+
+### MAC definition and requirements
+
+<Definition term="Message authentication code (MAC)">
+
+A keyed function computing a tag $t = \mathrm{MAC}(K, M)$ for a message $M$ with a secret key $K$ shared by sender and receiver. The receiver **verifies by recomputing** $\mathrm{MAC}(K, M')$ on the received message and comparing with the received tag. Provides integrity and data-origin authentication between the key holders – **not** a digital signature (no non-repudiation).
+
+</Definition>
+
+Requirements (slides):
+
+- **Forgery is hard under chosen messages:** even after obtaining tags for messages of his choice, the attacker cannot produce a valid tag for any new message.
+- **Tags look uniform and unpredictable** – a good MAC behaves like a pseudorandom function (PRF).
+- **The tag depends on all message bits** – changing any bit changes the tag unpredictably.
+
+<Definition term="EUF-CMA (existential unforgeability under chosen-message attack)">
+
+The standard security model for MACs (and signatures). **Attacker capabilities:** may ask an oracle for tags $\mathrm{MAC}_K(M_i)$ of any messages $M_i$ of his choice, adaptively, and may submit verification queries. **Assumptions:** does not know $K$; is computationally bounded. **Goal (break):** output any pair $(M, t)$ that verifies, with $M$ never queried. "Existential" = any message counts, even meaningless.
+
+</Definition>
+
+Generic attacks on a MAC with $k$-bit key and $t$-bit tag:
+
+- **Key search:** about $2^k$ trials (needs a few known message–tag pairs to confirm).
+- **Tag guessing:** success $2^{-t}$ per attempt, but each guess needs an online verification – so a 64-bit or even 32-bit tag can be acceptable if the number of verification attempts is limited.
+- **Birthday attacks on iterated MACs:** with an $n$-bit internal state, an internal collision appears after about $2^{n/2}$ messages and can be extended to a forgery (by the collision-extension property).
+
+<Callout type="warning" title="Practical rules">
+
+- **Use separate keys for encryption and MAC** (derive them with a KDF from one master key). Re-using one key for, e.g., CBC encryption and CBC-MAC creates attacks.
+- Compare tags in **constant time** – an early-exit comparison leaks via timing how many leading bytes are correct.
+- Include sequence numbers or timestamps if **replay** matters – a MAC alone does not detect a replayed valid message.
+
+</Callout>
+
+<KeyPoints>
+
+- Message authentication goals: integrity + origin. Encryption alone is insufficient (malleability; CRC is linear; WEP).
+- MAC: $t = \mathrm{MAC}(K, M)$, verify by recomputation, shared key ⇒ no non-repudiation.
+- Requirements: unforgeable under chosen messages (EUF-CMA), pseudorandom tags, depends on all bits.
+- Separate keys for enc and MAC; constant-time tag comparison; replay protection is extra.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-22", "hash-mac-40", "hash-mac-41"]} />
+
+## Block-cipher MACs
+
+### CBC-MAC
+
+<Definition term="CBC-MAC">
+
+Encrypt the message with a block cipher in CBC mode with **IV = 0** and output only the **last ciphertext block** as the tag:
+$C_0 = 0,\ C_i = E_K(C_{i-1} \oplus M_i),\ t = C_L$.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  M1[M1] --> E1["E_K"]
+  E1 -->|C1| X2(("XOR"))
+  M2[M2] --> X2
+  X2 --> E2["E_K"]
+  E2 -->|C2| X3(("XOR"))
+  M3[M3] --> X3
+  X3 --> E3["E_K"]
+  E3 --> T["tag = C3"]
+```
+
+**Weak spots:**
+
+1. **Secure only for fixed-length messages** (all messages have the same, agreed number of blocks).
+2. An **attacker-chosen or variable IV** breaks security: if the IV is sent with the tag, the attacker replaces $M_1$ by $M_1 \oplus \Delta$ and IV by $IV \oplus \Delta$ – the first cipher input $IV \oplus M_1$ is unchanged, so the tag stays valid.
+
+<Formula title="CBC-MAC forgery for variable-length messages">
+
+Let $M_1, M_2$ be one-block messages with $\mathrm{MAC}(M_1) = C_1 = E_K(M_1)$ and $\mathrm{MAC}(M_2) = C_2 = E_K(M_2)$. Then
+
+$$
+\mathrm{MAC}\big(M_1 \,\|\, (M_2 \oplus C_1)\big) = E_K\big(C_1 \oplus M_2 \oplus C_1\big) = E_K(M_2) = C_2.
+$$
+
+The attacker obtained a valid tag ($C_2$) for a new two-block message without the key. (For longer $M_2$, XOR $C_1$ into the first block of $M_2$ only.)
+
+</Formula>
+
+**Safe use / fixes:**
+
+- Use **IV = 0 and fixed length only**, or
+- prefer **CMAC** (NIST SP 800-38B), **XCBC** or **EMAC** (encrypt the CBC-MAC result once more under a second key: $t = E_{K_2}(\text{CBC-MAC}_{K_1}(M))$). Prepending the length as the first block also fixes it; appending the length does not.
+
+### CMAC
+
+<Definition term="CMAC">
+
+The NIST-standardized (SP 800-38B) CBC-MAC variant for **variable-length** messages (also known as OMAC1). From $K$ derive $L = E_K(0^{128})$ and two **subkeys** $K_1 = L \cdot x$, $K_2 = L \cdot x^2$ (doubling in $GF(2^{128})$). The last block is XORed with $K_1$ if it is complete; otherwise it is padded with **10\*** (a 1 bit then zeros) and XORed with $K_2$. Then ordinary CBC-MAC.
+
+</Definition>
+
+The subkey on the last block makes the final block "different" from an inner block, so the splicing forgery above no longer works, and $K_1 \ne K_2$ distinguishes padded from unpadded messages (so $M$ and $M \,\|\, 10^*$ get different tags).
+
+### DES DAA (legacy)
+
+The **Data Authentication Algorithm** (FIPS 113 / ANSI X9.9) was CBC-MAC with **DES**: 56-bit key and 64-bit block – both **too small today** (key search $2^{56}$, birthday on 64-bit state $2^{32}$). Legacy only.
+
+<Compare title="CBC-MAC vs CMAC" left="CBC-MAC" right="CMAC" rows={[
+  ["IV", "Must be fixed 0", "Fixed 0"],
+  ["Message length", "Secure **only** for fixed length", "Secure for **variable** length"],
+  ["Last block", "Processed like all others", "XORed with subkey $K_1$ (full) or padded 10* and XORed with $K_2$"],
+  ["Padding", "Not defined (must be unambiguous)", "10* padding, distinguished via $K_2$"],
+  ["Standard", "ISO/IEC 9797-1, FIPS 113 (DES)", "NIST SP 800-38B"],
+]} />
+
+<KeyPoints>
+
+- CBC-MAC: IV = 0, tag = last CBC block. Secure only for **fixed-length** messages; variable IV is fatal.
+- Forgery: $\mathrm{MAC}(M_1 \,\|\, (M_2 \oplus C_1)) = C_2$.
+- Fixes: CMAC (subkeys $K_1/K_2$, 10* padding), EMAC (extra encryption), XCBC, length prefix.
+- DES-based DAA: too small (56-bit key, 64-bit block).
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-12", "hash-mac-16", "hash-mac-35"]} />
+
+## HMAC
+
+### Naive hash MACs are insecure
+
+How to build a MAC from a hash? The obvious attempts fail:
+
+- **Secret prefix** $H(K \,\|\, M)$: broken by **length extension** for Merkle–Damgård hashes (see above).
+- **Secret suffix** $H(M \,\|\, K)$: an offline collision $H(M) = H(M')$ (no key needed!) gives $H(M \,\|\, K) = H(M' \,\|\, K)$ by collision extension – one tag query on $M$ forges $M'$. Security drops to collision resistance.
+- **Envelope** $H(K \,\|\, M \,\|\, K)$: better, but has known weaknesses and no clean proof.
+
+Hence the standardized **HMAC**.
+
+### Construction
+
+<Formula title="HMAC (RFC 2104)">
+
+$$
+\mathrm{HMAC}_K(M) = H\Big( (K^+ \oplus \mathrm{opad}) \,\big\|\, H\big( (K^+ \oplus \mathrm{ipad}) \,\|\, M \big) \Big)
+$$
+
+- $K^+$ = key padded with zeros to the hash **block size** $b$ (a key longer than $b$ is first hashed);
+- $\mathrm{ipad}$ = byte `0x36` repeated, $\mathrm{opad}$ = byte `0x5C` repeated ($b$ bits each);
+- inner hash over $S_i = K^+ \oplus \mathrm{ipad}$ followed by $M$; outer hash over $S_o = K^+ \oplus \mathrm{opad}$ followed by the inner digest.
+
+</Formula>
+
+```mermaid
+flowchart LR
+  K["K+ (key padded to b bits)"] -->|"XOR ipad 0x36"| SI["S_i"]
+  K -->|"XOR opad 0x5C"| SO["S_o"]
+  SI --> IN["inner H"]
+  M["message M"] --> IN
+  IN -->|"inner digest"| OUT["outer H"]
+  SO --> OUT
+  OUT --> T["HMAC_K(M)"]
+```
+
+**Example sizes:** HMAC-SHA256 uses $b = 512$ bits (64 bytes) and outputs 256 bits; HMAC-SHA512 uses $b = 1024$ bits and outputs 512 bits. Tags may be truncated (e.g. to 128 bits).
+
+**Practice (slides):**
+
+- Generally fast in software (the slides: "generally faster than [block-cipher] MAC").
+- Overhead about **three hash (compression) calls** compared with hashing $M$: one extra block $S_i$ in the inner hash, and the outer hash over $S_o$ plus the short inner digest (2 blocks). The overhead is constant, independent of $|M|$; the keyed states after $S_i$ and $S_o$ can even be precomputed.
+- Works with any iterated hash: **SHA-2, SHA-3, Whirlpool** (and historically MD5, SHA-1).
+
+### Why HMAC is secure
+
+- **Proven security** relates to the underlying hash: HMAC is a secure MAC (in fact a PRF) if the compression function, keyed via the chaining value, is a **PRF** – a much weaker requirement than collision resistance.
+- Attacking HMAC therefore requires either **brute-force key search or tag guessing**, or **cryptanalytic attacks exploiting weaknesses of the underlying hash construction** (on its pseudorandomness, not merely collisions).
+- **Hash collisions do not directly break HMAC:** the attacker cannot compute the inner hash offline because it starts from the secret state determined by $K$. HMAC-MD5 and HMAC-SHA1 are not broken as MACs by the known collision attacks (but are not recommended for new designs).
+- **Resistant to length extension:** the attacker sees only the outer hash output; extending it would require the secret outer key block $S_o$.
+
+<Callout type="note" title="Key message of the slides">
+
+HMAC security is primarily about **forgery resistance**, not collision resistance. An attacker who sees many valid message–tag pairs should still be unable to produce a valid tag for a new message.
+
+</Callout>
+
+<Compare title="HMAC vs CMAC" left="HMAC" right="CMAC" rows={[
+  ["Built from", "Hash function (SHA-2, SHA-3, …)", "Block cipher (AES)"],
+  ["Standard", "RFC 2104, FIPS 198", "NIST SP 800-38B"],
+  ["Key handling", "$K^+$ padded to block size, XOR ipad/opad", "Subkeys $K_1$, $K_2$ from $E_K(0)$"],
+  ["Tag length", "Hash length (256/512), may be truncated", "Block length (128), may be truncated"],
+  ["Typical use", "TLS (PRF, HKDF), JWT (HS256), IPsec, API request signing", "Constrained devices with AES hardware, smartcards, banking"],
+]} />
+
+<Deep title="Hashes for passwords and keys (HKDF, password hashing)">
+
+**HKDF** (RFC 5869) uses HMAC to *extract* a uniform key from input key material (e.g. a Diffie–Hellman secret) and *expand* it into several keys with context labels – a typical "building block" use of hashes and a way to get the separate encryption and MAC keys required above.
+
+**Passwords** are low-entropy, so a fast hash such as SHA-256 is the wrong tool: an attacker who steals $H(\text{pw})$ can test billions of guesses per second with GPUs, and identical passwords give identical hashes. Store passwords with a **salt** (random per-user value, defeats precomputed tables and reveals no equal passwords) and a deliberately **slow, ideally memory-hard** password-hashing function: PBKDF2 (iterated HMAC), bcrypt, scrypt, **Argon2** (winner of the Password Hashing Competition, 2015). The property relied upon is preimage resistance, multiplied by the cost per guess.
+
+</Deep>
+
+<KeyPoints>
+
+- $H(K \,\|\, M)$ is broken by length extension; $H(M \,\|\, K)$ falls to offline collisions. Use HMAC.
+- $\mathrm{HMAC}_K(M) = H((K^+ \oplus \mathrm{opad}) \,\|\, H((K^+ \oplus \mathrm{ipad}) \,\|\, M))$; ipad = 0x36…, opad = 0x5C…, $K^+$ = key padded to block size.
+- ≈ 3 extra compression calls; works with SHA-2, SHA-3, Whirlpool.
+- Security needs only PRF-like compression function: collisions do not break HMAC; immune to length extension. Attacks = key search, tag guessing, or cryptanalysis of the hash.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-11", "hash-mac-33", "hash-mac-34", "hash-mac-43"]} />
+
+## Combining encryption and MAC
+
+When you need both confidentiality and authenticity with separate primitives, the **order** matters. Three generic compositions (with independent keys $K_e$, $K_m$):
+
+```mermaid
+flowchart LR
+  subgraph EtM [Encrypt-then-MAC]
+    A1[PT] --> A2["C = Enc_Ke(PT)"]
+    A2 --> A3["t = MAC_Km(N || C)"]
+  end
+  subgraph MtE [MAC-then-Encrypt]
+    B1[PT] --> B2["t = MAC_Km(PT)"]
+    B2 --> B3["C = Enc_Ke(PT || t)"]
+  end
+  subgraph EaM [Encrypt-and-MAC]
+    C1[PT] --> C2["C = Enc_Ke(PT)"]
+    C1 --> C3["t = MAC_Km(PT)"]
+  end
+```
+
+<Definition term="Encrypt-then-MAC (EtM)">
+
+Encrypt first, then compute the MAC **over the nonce/IV and ciphertext** (and all relevant metadata); send $(N, C, t)$. The receiver verifies the tag **before** decrypting and rejects invalid messages without touching the decryption. Generically secure (IND-CCA, integrity of ciphertexts) given an IND-CPA cipher and a strongly unforgeable MAC. Used in **IPsec ESP, the TLS Encrypt-then-MAC extension (RFC 7366), OpenSSH `-etm` MACs**.
+
+</Definition>
+
+<Definition term="MAC-then-Encrypt (MtE)">
+
+Compute the MAC over the plaintext, append it, and encrypt $PT \,\|\, t$ (the tag is inside the ciphertext). The receiver must **decrypt before checking the tag**, so decryption errors (e.g. bad padding) and MAC errors can be distinguished – leading to **padding-oracle attacks** (SSL 3.0 → POODLE; TLS 1.0–1.2 CBC suites → Lucky Thirteen timing attack).
+
+</Definition>
+
+<Definition term="Encrypt-and-MAC (EaM)">
+
+Encrypt and MAC **in parallel**, the MAC computed over the **plaintext** and sent in the clear: $(C, \mathrm{MAC}(PT))$. The ciphertext is not authenticated directly, and a deterministic MAC of the plaintext leaks equality of plaintexts; possible chosen-ciphertext attacks. Used in legacy SSH (with a sequence number in the MAC).
+
+</Definition>
+
+<Compare title="EtM vs MtE vs EaM" left="Encrypt-then-MAC" right="MAC-then-Encrypt / Encrypt-and-MAC" rows={[
+  ["MAC computed over", "Nonce + ciphertext (+ metadata)", "Plaintext"],
+  ["Order at receiver", "Verify tag first, decrypt only if valid", "Must decrypt first, then verify"],
+  ["Ciphertext integrity", "Yes – any modified ciphertext rejected", "No direct ciphertext authentication"],
+  ["Known problems", "None generically (if MAC covers IV/nonce and metadata)", "MtE: padding oracles (SSL 3.0, TLS 1.0–1.2 CBC); EaM: leaks plaintext equality, CCA (legacy SSH)"],
+  ["Used in", "IPsec, TLS EtM extension, OpenSSH etm", "SSL/TLS CBC suites (MtE), SSH (EaM)"],
+  ["Recommendation", "**Use this** (or AEAD)", "Avoid"],
+]} />
+
+<Callout type="exam" title="EtM checklist">
+
+A good EtM answer mentions: MAC over **nonce/IV ∥ ciphertext**, authenticate **all relevant metadata** (headers, algorithm IDs, lengths), **sequence numbers against replay**, **independent keys**, verify **before** decrypting.
+
+</Callout>
+
+<KeyPoints>
+
+- **EtM** = MAC over nonce ∥ ciphertext; verify before decrypt; generically secure; IPsec, TLS EtM, OpenSSH etm.
+- **MtE** = tag inside ciphertext; decrypt before check → padding oracles (SSL 3.0, TLS 1.0–1.2 CBC).
+- **EaM** = MAC over plaintext in parallel; no ciphertext authentication; legacy SSH.
+- Always separate keys, authenticate metadata, add sequence numbers against replay.
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-13", "hash-mac-36"]} />
+
+## Authenticated encryption (AEAD)
+
+<Definition term="AEAD (authenticated encryption with associated data)">
+
+A symmetric scheme with
+**Encryption:** $\mathrm{Enc}(K, N, AD, PT) \to (CT, \mathrm{Tag})$;
+**Decryption:** recompute/verify $\mathrm{Tag} = F(K, N, AD, CT)$ – if valid output $PT$, if invalid **reject** ($\bot$) and output nothing.
+Guarantees: **confidentiality of PT**; **integrity of PT and AD**. The **associated data AD is only authenticated, not encrypted** (e.g. packet headers, sequence numbers that must be readable for routing).
+
+</Definition>
+
+<Definition term="Nonce">
+
+A "number used once": a per-message value that must **never repeat under the same key**. It need not be secret or random – a counter works.
+
+</Definition>
+
+The AEAD does the EtM composition correctly for you, so there is no way to misorder steps, and it is usually faster (one pass, hardware support).
+
+### AES-GCM and ChaCha20-Poly1305
+
+- **AES-GCM** = AES in **CTR mode** for encryption + **GHASH**, a polynomial MAC over $GF(2^{128})$ with key $H = E_K(0^{128})$; 96-bit nonce typical, 128-bit tag. Hardware-accelerated (AES-NI, carry-less multiply).
+- **ChaCha20-Poly1305** (RFC 8439) = ChaCha20 stream cipher + **Poly1305** one-time MAC (with a fresh Poly1305 key derived from ChaCha20 per nonce). Fast and constant-time in software without AES hardware (mobile).
+- Both are used in **TLS 1.2+**, and **TLS 1.3 allows only AEAD** cipher suites (AES-GCM, ChaCha20-Poly1305, AES-CCM).
+- **AES-CCM** = CTR + CBC-MAC (MAC-then-encrypt structure, but proven secure as a whole); used e.g. in WPA2 and Bluetooth LE.
+
+<Callout type="danger" title="Nonce uniqueness is critical">
+
+Reusing a nonce with the same key in AES-GCM: (1) the CTR keystream repeats, so $C_1 \oplus C_2 = P_1 \oplus P_2$ – confidentiality is lost; (2) the two tags give polynomial equations from which the GHASH key $H$ can be computed – the attacker can then **forge tags for arbitrary messages**. Same idea for ChaCha20-Poly1305. Ensure **nonce uniqueness** (counters, or random 96-bit nonces only for a limited number of messages per key) and **authenticate all associated data**.
+
+</Callout>
+
+**Misuse-resistant AEAD** (e.g. AES-GCM-SIV, SIV, Deoxys-II) limits the damage of nonce reuse: a repeated nonce only reveals whether the same (AD, PT) was encrypted twice.
+
+### CAESAR competition portfolio
+
+The CAESAR competition (2013–2019) ended in **2019** with a **portfolio rather than a single winner**, grouped by use case:
+
+| Use case | Portfolio (final, 2019) |
+|---|---|
+| 1. Lightweight (constrained environments) | **Ascon** (first choice), ACORN |
+| 2. High-performance (software/hardware) | **AEGIS-128**, **OCB** |
+| 3. Defense in depth (robustness, nonce-misuse resistance) | **Deoxys-II** (first choice), **COLM** |
+
+**Impact:** real-world options beyond GCM; **Ascon** (a sponge/duplex design) was **selected by NIST for lightweight cryptography in 2023**.
+
+<Callout type="note" title="Slide vs official portfolio">
+
+The slide groups "High-perf SW → AEGIS, OCB, COLM; Misuse-resistant → Deoxys-II, MORUS". In the official final portfolio COLM is in the defense-in-depth category together with Deoxys-II, and MORUS was a finalist but not selected. For the exam, the key facts are: portfolio not a single winner; Ascon for lightweight (later NIST 2023); AEGIS/OCB for performance; Deoxys-II for misuse resistance.
+
+</Callout>
+
+<Compare title="Generic composition vs AEAD" left="Generic composition (EtM)" right="AEAD (GCM, ChaCha20-Poly1305)" rows={[
+  ["Keys", "Two independent keys", "One key"],
+  ["Passes", "Two (encrypt, MAC)", "One integrated scheme"],
+  ["Associated data", "Must be manually included in the MAC", "Built-in AD input"],
+  ["Misuse risk", "Wrong order, missing IV in MAC, key reuse", "Nonce reuse is catastrophic (non-SIV modes)"],
+  ["Example", "AES-CBC + HMAC-SHA256 (EtM)", "AES-GCM, ChaCha20-Poly1305, Ascon"],
+]} />
+
+<KeyPoints>
+
+- AEAD: $\mathrm{Enc}(K, N, AD, PT) \to (CT, \mathrm{Tag})$; decryption outputs PT only if the tag verifies, else ⊥.
+- PT: confidential + authenticated; AD: authenticated only.
+- AES-GCM (CTR + GHASH), ChaCha20-Poly1305; TLS 1.3 is AEAD-only. Nonce reuse destroys confidentiality and lets attackers forge.
+- CAESAR 2019: portfolio – Ascon (lightweight; NIST LWC 2023), AEGIS & OCB (performance), Deoxys-II & COLM (defense in depth).
+
+</KeyPoints>
+
+<Quiz ids={["hash-mac-14", "hash-mac-15", "hash-mac-21", "hash-mac-44", "hash-mac-45"]} />
+
+## Choosing the right tool
+
+<Callout type="exam" title="Practical application questions">
+
+| Situation | Use | Why |
+|---|---|---|
+| Check a downloaded file against a hash published on the vendor's HTTPS site | SHA-256 / SHA-3 | Trusted channel for the hash; second-preimage resistance |
+| Two servers sharing a key, messages must not be forged | HMAC-SHA256 or CMAC-AES (+ sequence numbers) | Symmetric, fast; MAC gives integrity + authenticity |
+| Encrypted channel | AEAD (AES-GCM, ChaCha20-Poly1305) or EtM | Confidentiality + integrity; avoid MtE/EaM |
+| Software update verified by millions of clients, provable origin | Digital signature over SHA-256/SHA-3 digest | Public verification, non-repudiation, collision resistance needed |
+| Variable-length messages with a block cipher MAC | CMAC, not raw CBC-MAC | CBC-MAC forgeable for variable length |
+| Need arbitrary-length output (KDF, mask) | SHAKE128/256, HKDF | XOF / KDF |
+| Many large files, parallel hashing, Merkle proofs | BLAKE3 / tree hash | Parallel, tree structure |
+| Store passwords | Argon2 / scrypt / bcrypt / PBKDF2 with salt | Slow, salted; plain hash too fast |
+| Constrained IoT device | Ascon (AEAD + hash) | Lightweight, NIST 2023 |
+| Simple keyed hash with SHA-3 | KMAC (or a plain key-prefix MAC with SHA-3) | Sponge has no length extension |
+
+</Callout>
+
+<Quiz ids={["hash-mac-39", "hash-mac-31"]} />
+
+## Exam cheat sheet
+
+**Goals and tags**
+- Integrity = detect changes; authenticity = who sent/approved (implies integrity); identification = prove identity by key ownership (live, challenge–response).
+- Tag = checkable redundancy. Hash (no key): integrity only, needs a trusted copy. MAC (shared key): integrity + authenticity, **no** non-repudiation. Signature (private key): + **non-repudiation**, public verifiability.
+
+**Hash properties ($n$-bit output)**
+
+| Property | Task | Generic cost | Attack it stops |
+|---|---|---|---|
+| Preimage (one-way) | given $h$ find $x$ | $2^n$ | fake commitment / timestamp, recover secret |
+| 2nd preimage (weak CR) | given $x$ find $y \ne x$ | $2^n$ | swap signed doc (beneficiary B → C) |
+| Collision (strong CR) | find any $x \ne y$ | $2^{n/2}$ | sign-then-swap twin contracts |
+
+- CR ⇒ 2nd-preimage resistance; CR does not generally imply one-way. OWHF = preimage + 2nd preimage; CRHF = 2nd preimage + collision.
+- Signatures on attacker-influenced data need **collision resistance**; commitments: binding = CR, hiding = one-way + randomness.
+
+**Birthday:** $p \approx 1 - e^{-k^2/2N}$, $N = 2^n$; $k = \sqrt N$ → 39 %, $2\sqrt N$ → 86 %, $3\sqrt N$ → 99 %; 50 % at $1.18\sqrt N$. Collision security $n/2$ bits ⇒ 128-bit hash gives $2^{64}$ (feasible); for $s$-bit security use $2s$-bit hash.
+
+**Constructions**
+- Iterated: pad → IV → $h_i = F(h_{i-1}, M_i)$ → finalize.
+- **Merkle–Damgård** (MD5, SHA-1, SHA-2): length padding (MD-strengthening) ⇒ CR of $F$ ⇒ CR of $H$; preimage needs more; **length extension**; collisions extend with common suffix.
+- SHA-256 padding: 1, zeros, 64-bit length, blocks of 512 bits ⇒ blocks $= \lceil (L + 65)/512 \rceil$ (55 bytes → 1 block, 56 bytes → 2). SHA-512: 128-bit length, 1024-bit blocks.
+- **Sponge** (SHA-3): $b = r + c$, absorb/squeeze, duplex, security ≈ $c/2$, indifferentiable from RO, no length extension, XOF.
+- Block-cipher based: Davies–Meyer $E_{M_i}(H_{i-1}) \oplus H_{i-1}$; MMO $E_{H}(M_i) \oplus M_i$; **Miyaguchi–Preneel** $E_{H_{i-1}}(M_i) \oplus M_i \oplus H_{i-1}$ (Whirlpool).
+- Tree: BLAKE3, ParallelHash – parallel, Merkle proofs.
+
+**Attacks**
+- Length extension: $H(M), |M|$ ⇒ $H(M \,\|\, \mathrm{pad} \,\|\, M')$; breaks $H(K \,\|\, M)$ (Flickr 2009).
+- $H(M \,\|\, K)$: offline collision ⇒ forgery.
+- Identical-prefix ($P$ same, SHAttered) vs **chosen-prefix** ($P \ne P'$: rogue CA 2008 MD5, Flame 2012 MD5, Shambles 2020 SHA-1).
+- Fix: domain-separated standard constructions (HMAC, HKDF, KMAC), sponge, AEAD.
+
+**Standards**
+- MD5: 128 bits, collisions 2004.
+- SHA-1: NIST/NSA 1993, revised 1995, FIPS 180-1, DSA; 160 bits; 2005 $\lt 2^{69}$; **SHAttered 2017 $2^{63.1}$** (identical-prefix, PDFs, CWI + Google); **Shambles 2020 $2^{63.4}$** (chosen-prefix). Speed-up vs $2^{80}$: $2^{16.9}$.
+- SHA-2: FIPS 180-2 (2002) SHA-256/384/512; SHA-224 2004. 224/256: 32-bit words, 512-bit block, 64 rounds; 384/512: 64-bit words, 1024-bit block, 80 rounds. Improved rounds + message expansion vs SHA-1.
+- Whirlpool: NESSIE, Miyaguchi–Preneel, AES-like, 8×8 bytes, 10 rounds, 512 bits, KSA ⇒ ~2× cost.
+- SHA-3: why = diversity + no length extension. 2008–2012, 64 → 51 → 14 → 5 → Keccak 2012 → FIPS 202 (2015). NIST: avoid SHA-1 after 2010.
+- Keccak-f[1600]: 24 rounds θ (parity) ρ (rotate) π (lane permute) χ (non-linear) ι (constant); XOR/AND/NOT/ROT, no tables. SHA3-256: $r = 1088$, $c = 512$, collision $2^{128}$, preimage $2^{256}$. SHA3-224/384/512: $c = 448/768/1024$, $r = 1152/832/576$. SHAKE128 $c = 256$, SHAKE256 $c = 512$.
+- Reduced-round: collisions ~5 rounds practical, 6 rounds ~$2^{50}$; preimages ~8 rounds. Constant-time friendly; DPA needs countermeasures.
+
+**MACs**
+- Requirements: unforgeable under chosen messages (EUF-CMA), uniform/unpredictable tags, depends on all bits. Separate keys enc/MAC. Constant-time compare. Replay needs sequence numbers.
+- Encryption + CRC32 ≠ authentication: CRC linear, CTR/stream malleable (WEP), CBC malleable + padding oracle.
+- **CBC-MAC**: IV = 0, tag = last block, fixed length only. Forgery $\mathrm{MAC}(M_1 \,\|\, (M_2 \oplus C_1)) = C_2$. Variable IV: $M_1 \oplus \Delta$, $IV \oplus \Delta$.
+- **CMAC** (SP 800-38B): $L = E_K(0)$, $K_1 = 2L$, $K_2 = 4L$; full last block ⊕ $K_1$, else 10* pad ⊕ $K_2$. EMAC, XCBC alternatives. DES DAA legacy/too small.
+- **HMAC** (RFC 2104): $H((K^+ \oplus \mathrm{opad}) \,\|\, H((K^+ \oplus \mathrm{ipad}) \,\|\, M))$, ipad 0x36, opad 0x5C, $K^+$ padded to block size $b$. ≈3 extra compression calls. Works with SHA-2/SHA-3/Whirlpool. Collisions don't break it; no length extension; attacks = key search, tag guessing, hash cryptanalysis. Security = forgery resistance.
+- Generic MAC attacks: key search $2^k$, tag guess $2^{-t}$ per online try, internal-collision forgery after $2^{n/2}$ for iterated MACs.
+
+**Composition**
+- **EtM** (MAC over nonce ∥ CT, verify first): secure – IPsec, TLS EtM ext., OpenSSH etm.
+- **MtE** (tag inside CT): padding oracles – SSL 3.0 (POODLE), TLS 1.0–1.2 CBC (Lucky 13).
+- **EaM** (MAC over PT in parallel): no CT authentication, CCA – legacy SSH.
+
+**AEAD**
+- $\mathrm{Enc}(K, N, AD, PT) \to (CT, \mathrm{Tag})$; invalid tag ⇒ ⊥. PT confidential + authentic; AD authentic only.
+- AES-GCM (CTR + GHASH), ChaCha20-Poly1305 (RFC 8439); TLS 1.3 AEAD only. Nonce reuse ⇒ keystream reuse + GHASH key recovery ⇒ forgeries. SIV/GCM-SIV/Deoxys-II = misuse-resistant.
+- CAESAR 2019 portfolio: Ascon (lightweight; NIST LWC 2023), ACORN; AEGIS-128, OCB (performance); Deoxys-II, COLM (defense in depth). Slide lists MORUS as misuse-resistant – it was a finalist, not in the final portfolio.
+
+**Passwords:** salt + slow/memory-hard (Argon2, scrypt, bcrypt, PBKDF2), never a single fast hash.

@@ -1,0 +1,1282 @@
+Symmetric cryptography is fast, but it has a chicken-and-egg problem: two parties can only talk securely once they already share a secret key. **Public-key cryptography** (also called *asymmetric* cryptography) breaks this circle. Every user owns a **key pair**: a *private key* kept secret and a *public key* that can be published to the whole world. Anyone can use the public key to encrypt to its owner or to verify the owner's signatures. Only the owner can decrypt or sign. Security does not come from secrecy of the algorithm or of a shared key. It comes from **computational hardness**: computing the public key from the private key is easy, but going back is believed to be infeasible.
+
+This chapter covers the ideas behind public-key cryptography, the hard problems it relies on (factoring, RSA, discrete logarithm, elliptic-curve discrete logarithm), the arithmetic that makes it practical, RSA in full detail (key generation, CRT, padding, attacks), Diffie–Hellman and ElGamal, digital signatures (DSA, ECDSA, EdDSA, RSA-PSS), elliptic curves, key sizes and security levels, hybrid encryption and the quantum threat. These are exactly the topics behind exam questions such as *"Why do symmetric ciphers and RSA need different key sizes?"* and *"Why combine symmetric and asymmetric encryption?"*.
+
+## Why public-key cryptography
+
+### Limits of symmetric keys
+
+The Handbook lists three things that symmetric cryptography alone cannot do well:
+
+1. **Key establishment and management.** A shared key must be set up over a channel that is both confidential and authentic, for example a courier or a trusted third party. In a network of $n$ users where every pair needs its own key, there are $n(n-1)/2$ keys and each user stores $n-1$ of them. With public keys, each user has one key pair, so $n$ key pairs in total.
+2. **No public verifiability.** A MAC tag can only be checked by someone who holds the key. A software vendor cannot use a MAC to let hundreds of millions of users check an update, because it would need a separate key for each user.
+3. **Deniability.** If Alice sends Bob a MAC-protected message, Bob cannot prove to a judge that Alice sent it. Bob knows the key too, so he could have made the tag himself.
+
+<Formula title="Number of keys: symmetric vs public-key">
+
+$$
+\text{symmetric (pairwise): } \binom{n}{2} = \frac{n(n-1)}{2} \qquad\text{public-key: } n \text{ key pairs}
+$$
+
+Example: $n = 1000$ users need $1000\cdot 999/2 = 499\,500$ symmetric keys, but only $1000$ key pairs.
+
+</Formula>
+
+### A short history
+
+The lecture calls this the **PKC revolution**. Two things made it possible. There was a practical need: key distribution for secure telephony and open networks. There was also a mathematical toolkit (modular arithmetic, group orders, Euler/Fermat, number-theoretic algorithms) and enough computing power to do big-integer arithmetic.
+
+<Timeline items={[
+  { year: "1969–70", title: "Ellis (GCHQ)", text: "\"Non-secret encryption\": the concept of public-key encryption, classified." },
+  { year: "1973", title: "Cocks (GCHQ)", text: "RSA-type exponentiation (the Handbook says: RSA with encryption exponent $e = N$)." },
+  { year: "1974", title: "Williamson (GCHQ) / Merkle", text: "Williamson: key agreement via exponentiation (classified). Merkle (Berkeley undergraduate): **Merkle puzzles**, the first public idea of key establishment over an insecure channel." },
+  { year: "1976", title: "Diffie–Hellman", text: "\"New Directions in Cryptography\": public key exchange (inspired by Merkle puzzles), plus the concepts of public-key encryption and digital signatures." },
+  { year: "1977/78", title: "RSA", text: "Rivest, Shamir, Adleman: first practical public-key encryption *and* signature scheme (invented 1977, published 1978)." },
+  { year: "1985", title: "ECC, ElGamal", text: "Koblitz and Miller independently propose elliptic-curve cryptography; ElGamal publishes DL-based encryption and signatures." },
+  { year: "1997", title: "GCHQ disclosure", text: "The British GCHQ reveals the earlier classified work of Ellis, Cocks and Williamson." },
+]} />
+
+<Callout type="note" title="Slides vs Handbook">
+
+The slides list *Ellis 1969–70, Cocks 1973, Williamson 1974, Diffie–Hellman 1976*. The Handbook gives Ellis 1970 and describes Cocks' 1973 scheme as "RSA with $e = N$". It also notes that GCHQ did **not** discover digital signatures.
+
+</Callout>
+
+### Key pairs and their uses
+
+<Definition term="Key pair">
+
+A pair (private key, public key) produced by a key-generation algorithm. The public key may be shared with anyone. The private key is known only to its owner. It must be computationally infeasible to derive the private key from the public key.
+
+</Definition>
+
+Public-key cryptography is used in three ways:
+
+- **Public-key encryption** gives *secrecy*. It is **slow**, so it does not replace symmetric encryption. It is used to transport short secrets such as session keys.
+- **Digital signatures** give *authentication*: integrity, data-origin authentication and non-repudiation.
+- **Key distribution / key agreement** establishes symmetric session keys. With ephemeral keys it also gives *forward secrecy* of those session keys.
+
+The lecture sorts the operations by whether they come in *inverse pairs*:
+
+<Compare title="Operation model of public-key primitives" left="Inverse operations" right="No inversion" rows={[
+  ["Encryption", "public **encrypt** → private **decrypt** (RSA, ElGamal)", "–"],
+  ["Signatures", "private **sign** → public **verify** (RSA-PSS, DSA, ECDSA, EdDSA)", "–"],
+  ["Key distribution", "–", "both sides **mix** their own private key with the other's public value (DH, ECDH)"],
+]} />
+
+<Compare title="Algorithm families by purpose" left="Classical" right="Post-quantum (FIPS 203–206)" rows={[
+  ["Encryption / KEM only", "ElGamal", "Kyber (ML-KEM), McEliece, HQC, BIKE"],
+  ["Key agreement only", "DH, ECDH, X25519", "– (KEMs are used instead)"],
+  ["Signatures only", "DSA, ECDSA, EdDSA", "Dilithium (ML-DSA), SPHINCS+ (SLH-DSA), Falcon (FN-DSA)"],
+  ["Dual use", "RSA: encryption **and** signatures, but use **separate key pairs**", "–"],
+]} />
+
+<Callout type="warning" title="One key pair, one purpose">
+
+The same RSA key-generation algorithm produces keys for encryption and for signatures. Even so, a given RSA key pair should be used for **only one** scheme. Reusing key material for several purposes is bad practice, and some attacks turn a decryption oracle into a signing oracle or the reverse.
+
+</Callout>
+
+<KeyPoints>
+
+- Public-key cryptography removes the need for a pre-shared secret. It needs $n$ key pairs instead of $n(n-1)/2$ keys and adds public verifiability and non-repudiation.
+- Three uses: encryption (secrecy), signatures (authentication), key agreement (session keys and forward secrecy).
+- Encrypt with the **recipient's public** key. Sign with the **signer's private** key.
+- Public-key crypto is slow, so it complements symmetric crypto and does not replace it.
+- RSA is dual-use but needs separate key pairs. ElGamal is encryption only, DH is key agreement only, (EC)DSA/EdDSA are signatures only.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-01", "public-key-03", "public-key-28", "public-key-22"]} />
+
+## Hard problems behind PKC
+
+### One-way and trapdoor functions
+
+The basic principle is that **private → public is easy, public → private is hard**.
+
+<Definition term="One-way function">
+
+A function $f$ that is easy (polynomial-time) to compute, but for which, given $y = f(x)$ for random $x$, finding any preimage is computationally infeasible.
+
+</Definition>
+
+<Definition term="Trapdoor one-way function">
+
+A one-way function that becomes easy to invert if one knows extra secret information, the **trapdoor**. Example: RSA $f(m) = m^e \bmod N$ is hard to invert, but easy with $d$ (equivalently, with the factors $p, q$ of $N$).
+
+</Definition>
+
+The lecture gives two pairs of an easy direction and a hard direction:
+
+- multiplication $p \cdot q = N$ (easy) ↔ **factoring** $N$ (hard). RSA: the modulus $N$ is public, the **factors** are secret.
+- modular exponentiation $g^x \bmod p$ (easy) ↔ **discrete logarithm** (hard). The result $g^x$ and the values $g$ and the modulus are public, the **exponent $x$** is secret.
+
+<Callout type="exam" title="Hardness is a belief, not a theorem">
+
+The inverse problems are only **believed** to be hard. Nobody has proven them hard, and they are **not** known to be NP-complete. All public-key security rests on assumptions like "factoring 3072-bit RSA moduli is infeasible".
+
+</Callout>
+
+### Intuition from the lecture
+
+**RSA as a rotating wheel.** Picture a wheel with a hidden number of positions. Encryption rotates forward by $e$ positions (public). Decryption rotates forward again by the *complement*, the amount that completes full cycles and brings you back to the start. To compute the complement you need the cycle size, which is $\varphi(N)$, and the cycle size stays hidden unless you can factor $N$.
+
+**Discrete log looks random.** Over the real numbers, $x < y \Rightarrow g^x < g^y$, so you can find a logarithm by bisection. Modulo a prime this order is destroyed, and the mapping from exponent to result looks random:
+
+| $x$ | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| $2^x \bmod 11$ | 2 | 4 | 8 | 5 | 10 | 9 | 7 | 3 | 6 | 1 |
+| $7^x \bmod 11$ | 7 | 5 | 2 | 3 | 10 | 4 | 6 | 9 | 8 | 1 |
+
+Both 2 and 7 are **generators** of $\mathbb{Z}_{11}^*$: their powers run through all of $1..10$.
+
+### Factoring and the RSA problem
+
+<Definition term="Integer factorization problem">
+
+Given a composite $N$ (for RSA: $N = pq$ with random primes $p, q$ of equal size), find its prime factors.
+
+</Definition>
+
+<Definition term="RSA problem (RSAP)">
+
+Given an RSA public key $(N, e)$ and $c = m^e \bmod N$, find $m$. In other words, compute $e$-th roots modulo $N$ without the private key.
+
+</Definition>
+
+How these problems relate (Handbook, via *polynomial-time reductions*):
+
+- Computing $\varphi(N)$ ≡ factoring. Given $\varphi(N)$: $p + q = N - \varphi(N) + 1$, and $p, q$ are the roots of $X^2 - (p+q)X + N = 0$.
+- Computing $d$ from $(N, e)$ ≡ factoring (Coron–May). Recovering the private key is **no easier** than factoring.
+- RSAP ≤ factoring: if you can factor, you can compute $d$ and decrypt. The converse is **unknown**: RSAP might be easier than factoring. No such method is known, so we assume RSAP is as hard as factoring.
+
+### Discrete logarithm problem
+
+<Definition term="Discrete logarithm problem (DLP)">
+
+Given a prime $p$, a generator $g$ of $\mathbb{Z}_p^*$ and $h \in [1, p-1]$, find $\ell \in [0, p-2]$ with $g^\ell \equiv h \pmod p$. We write $\ell = \log_g h$.
+
+</Definition>
+
+<Definition term="Elliptic curve discrete logarithm problem (ECDLP)">
+
+Given an elliptic curve $E$ over $\mathbb{Z}_p$, a point $P$ of prime order $n$ and a point $Q \in \langle P \rangle$, find $\ell \in [0, n-1]$ with $Q = \ell P$.
+
+</Definition>
+
+The **Diffie–Hellman problem** asks for $g^{xy}$ given $g^x$ and $g^y$. The best known way to solve it is to solve the DLP.
+
+### Polynomial, subexponential, exponential
+
+The input size of a number $N$ is its **bit length** $k \approx \log_2 N$. Do not confuse it with $N$ itself. Running times are measured in $k$:
+
+- **polynomial**: $O(k^c)$, which counts as efficient (multiplication, exponentiation, gcd);
+- **fully exponential**: $2^{ck}$, for example brute force, or Pollard rho for ECDLP at $\approx 2^{k/2}$;
+- **subexponential**: in between, written with the $L$-notation.
+
+<Formula title="L-notation for subexponential algorithms">
+
+$$
+L_N[\alpha, c] = O\!\left(e^{(c+o(1))(\ln N)^{\alpha}(\ln\ln N)^{1-\alpha}}\right)
+$$
+
+$\alpha = 0$ is polynomial and $\alpha = 1$ is fully exponential. **GNFS** factoring and the NFS for DLP in $\mathbb{Z}_p^*$ run in $L_N[1/3, 1.923]$. The quadratic sieve runs in $L_N[1/2, 1]$ and the random-squares method in $L_N[1/2, 2]$.
+
+</Formula>
+
+This one formula explains the key-size table later in the chapter. Factoring and DLP in $\mathbb{Z}_p^*$ have **subexponential** attacks, so RSA and DH need huge parameters. ECDLP has only **fully exponential** generic attacks, so ECC can use much smaller parameters.
+
+<KeyPoints>
+
+- Trapdoor one-way function: easy forward, hard backward, easy backward with the trapdoor (RSA: $d$ or $p, q$).
+- RSA relies on factoring and the RSA problem. DH, DSA and ElGamal rely on the DLP. ECC relies on the ECDLP.
+- Computing $d$ or $\varphi(N)$ is equivalent to factoring. RSAP ≤ factoring, and the converse is open.
+- Hardness is assumed, not proven (not NP-complete).
+- GNFS is subexponential $L_N[1/3, 1.923]$. ECDLP has only exponential $\sqrt{n}$ attacks.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-02", "public-key-16", "public-key-17", "public-key-42"]} />
+
+## Modular arithmetic toolkit
+
+### Cost of the operations
+
+Public-key cryptography is built from big-integer modular arithmetic. For $n$-bit operands (lecture):
+
+| Operation | Cost | Algorithm |
+|---|---|---|
+| Addition / subtraction | $O(n)$ | schoolbook |
+| Multiplication | $O(n^2)$ | schoolbook; Karatsuba / Toom–Cook $\approx O(n^{1.6})$, FFT $O(n \log n)$ |
+| Exponentiation $a^e$ | $O(\log e)$ multiplications | square-and-multiply |
+| Inversion $a^{-1} \bmod n$ | $O(n^2)$ | extended Euclid |
+
+Modular reduction is sped up with **Montgomery** reduction (preferred) or **Barrett** reduction, which precompute constants and avoid long division. NIST curves pick special primes so that reduction needs only additions (see P-256 below).
+
+<Callout type="note" title="Slides vs Handbook on complexity">
+
+The Handbook states inversion and exponentiation as $O(k^3)$ bit operations: up to $2k$ division steps of $O(k^2)$ each, and $\le 2(k-1)$ modular multiplications. One of its exercises tightens Euclid to $O(k^2)$. The slide states $O(n^2)$ for inversion and counts exponentiation in *multiplications* ($O(\log e)$). Both views are consistent.
+
+</Callout>
+
+<Callout type="danger" title="Constant time">
+
+These operations can **leak information about their operands** through timing, for example data-dependent branches, early exits on small values, or special cases such as multiplying by 0 or raising to the power 1. Implementations must be protected (constant-time code). See the side-channel section below.
+
+</Callout>
+
+### Square-and-multiply
+
+Computing $a^m$ by $m-1$ multiplications is exponential in the bit length. Instead, scan the bits of the exponent:
+
+```text
+r ← 1
+for each bit b of the exponent (MSB → LSB):
+    r ← r² mod n          # always square
+    if b = 1:
+        r ← r · a mod n   # multiply only for 1-bits
+```
+
+For a $k$-bit exponent this takes at most $k$ squarings and $k$ multiplications.
+
+<Callout type="example" title="Worked example: $3^{13} \bmod 35$">
+
+$13 = 1101_2$. Start with $r = 1$.
+- bit 1: $r = 1^2 \cdot 3 = 3$
+- bit 1: $r = 3^2 \cdot 3 = 27$
+- bit 0: $r = 27^2 = 729 \equiv 29$
+- bit 1: $r = 29^2 = 841 \equiv 1$, then $r = 1 \cdot 3 = 3$
+
+So $3^{13} \bmod 35 = 3$.
+
+</Callout>
+
+The `if b = 1` line is exactly what timing and power attacks exploit: 1-bits take longer than 0-bits.
+
+<PowerTraceDemo />
+
+### Euclid and modular inverses
+
+$\gcd(a, b) = \gcd(b, a \bmod b)$. Repeating this step gives the **Euclidean algorithm**. The **extended** Euclidean algorithm also returns $x, y$ with $ax + by = \gcd(a,b)$. If $\gcd(a, n) = 1$, then $ax \equiv 1 \pmod n$, so $x = a^{-1} \bmod n$. RSA uses this to compute $d = e^{-1} \bmod \varphi(N)$, and ECDSA uses it to compute $k^{-1} \bmod n$.
+
+### Chinese Remainder Theorem
+
+<Definition term="Chinese Remainder Theorem (CRT)">
+
+If $m_1, \dots, m_k$ are **pairwise coprime** and $M = m_1 \cdots m_k$, then
+$\mathbb{Z}_M \cong \mathbb{Z}_{m_1} \times \dots \times \mathbb{Z}_{m_k}$ via $x \mapsto (x \bmod m_1, \dots, x \bmod m_k)$.
+The map is one-to-one, and the inverse is computed by **CRT recombination**.
+
+</Definition>
+
+For two moduli: find $s, t$ with $sm + tn = 1$ (extended Euclid). Then $x = (a\,tn + b\,sm) \bmod mn$ solves $x \equiv a \pmod m$, $x \equiv b \pmod n$.
+
+The CRT is used in two ways:
+
+- **Speed:** split a big modulus into smaller ones, compute in parallel, recombine. This is used for RSA decryption.
+- **Divide and conquer:** split a big problem into smaller ones. Example: solve $x^2 \equiv 1 \pmod{15}$. Mod 3 the solutions are $x \equiv \pm 1$, mod 5 they are $x \equiv \pm 1$. That gives 4 combinations: $x \in \{1, 4, 11, 14\}$.
+
+<Callout type="warning" title="Slide typo">
+
+The CRT slide shows the example "$x \equiv 14 \pmod{15} \leftrightarrow x \equiv 1 \pmod 3, x \equiv 4 \pmod 5$". The correct value is $14 \bmod 3 = \mathbf{2}$, so $14 \leftrightarrow (2, 4)$. The pair $(1, 4)$ corresponds to $x = 4$.
+
+</Callout>
+
+<KeyPoints>
+
+- Square-and-multiply: $O(\log e)$ multiplications. Its branch on the key bits leaks through side channels.
+- Extended Euclid computes modular inverses ($d = e^{-1} \bmod \varphi$).
+- CRT: $\mathbb{Z}_{pq} \cong \mathbb{Z}_p \times \mathbb{Z}_q$ for coprime moduli. Used for speed (RSA-CRT) and for splitting problems.
+- Montgomery or Barrett for fast reduction. Karatsuba, Toom–Cook and FFT for fast multiplication.
+
+</KeyPoints>
+
+## RSA
+
+### Key generation
+
+1. Pick two random **distinct primes** $p, q$ of the target size (same bit length), using probabilistic tests or constructions (next section).
+2. $N = pq$ and $\varphi(N) = (p-1)(q-1)$.
+3. Pick $e$ with $1 < e < \varphi(N)$ and $\gcd(e, \varphi(N)) = 1$. In practice $e = 65537$.
+4. $d = e^{-1} \bmod \varphi(N)$ (extended Euclid). Alternatively, pick $d$ first and compute $e = d^{-1}$.
+5. Public key $(N, e)$. Private key $d$, plus $p, q$ and the CRT values.
+
+Why $ed \equiv 1 \pmod{\varphi(N)}$? Encrypting and then decrypting must give back $m$: $D(E(m)) = E(D(m)) = m^{ed} \equiv m^1 \pmod N$. Exponents behave modulo $\varphi(N)$, so we need $ed \equiv 1 \pmod{\varphi(N)}$.
+
+<Callout type="warning" title="Slide typo: gcd condition">
+
+The key-generation slide writes "choose $e$, $\gcd(e, N) = 1$". The correct condition is $\gcd(e, \varphi(N)) = 1$. Otherwise $e$ has no inverse modulo $\varphi(N)$ and $d$ does not exist. The Handbook (Alg. 8.1) states it correctly.
+
+</Callout>
+
+### Encryption, decryption, signatures
+
+<Formula title="Basic (textbook) RSA">
+
+$$
+c = m^e \bmod N \qquad m = c^d \bmod N \qquad\text{for } m \in [0, N-1]
+$$
+
+$$
+\text{sign: } s = H(m)^d \bmod N \qquad \text{verify: } s^e \bmod N \overset{?}{=} H(m)
+$$
+
+The basic signature scheme hashes first. $H$ is a collision-resistant hash whose output is shorter than $N$.
+
+</Formula>
+
+### Why decryption works
+
+$ed = 1 + k(p-1)(q-1)$ for some $k \ge 1$. Work modulo $p$:
+
+- if $p \mid m$: both sides are $0$, so $m^{ed} \equiv m \pmod p$;
+- otherwise, by **Fermat's little theorem** $m^{p-1} \equiv 1 \pmod p$. Then $m^{ed} = m \cdot (m^{p-1})^{k(q-1)} \equiv m \pmod p$.
+
+The same argument works modulo $q$. Since $p \ne q$ are primes, both divide $m^{ed} - m$, so $pq = N$ divides it: $m^{ed} \equiv m \pmod N$.
+
+<Definition term="Fermat's little theorem">
+
+If $p$ is prime and $p \nmid a$, then $a^{p-1} \equiv 1 \pmod p$. (Euler's generalisation: $a^{\varphi(n)} \equiv 1 \pmod n$ for $\gcd(a, n) = 1$.)
+
+</Definition>
+
+### Worked examples
+
+<Callout type="example" title="RSA by hand: p = 5, q = 11, e = 3">
+
+- $N = 55$, $\varphi(N) = 4 \cdot 10 = 40$. $\gcd(3, 40) = 1$ ✓.
+- $d = 3^{-1} \bmod 40 = 27$, since $3 \cdot 27 = 81 = 2 \cdot 40 + 1$.
+- Encrypt $m = 2$: $c = 2^3 = 8$. Decrypt: $8^{27} \bmod 55 = 2$ ✓.
+- Encrypt $m = 7$: $c = 7^3 = 343 = 6 \cdot 55 + 13$, so $c = 13$. Decrypt: $13^{27} \bmod 55 = 7$ ✓.
+
+</Callout>
+
+<Callout type="example" title="RSA: p = 61, q = 53, e = 17">
+
+- $N = 3233$, $\varphi(N) = 60 \cdot 52 = 3120$, $d = 17^{-1} \bmod 3120 = 2753$ (check: $17 \cdot 2753 = 46801 = 15 \cdot 3120 + 1$).
+- Encrypt $m = 65$: $c = 65^{17} \bmod 3233 = 2790$. Decrypt: $2790^{2753} \bmod 3233 = 65$.
+- Sign $h = 100$: $s = 100^{2753} \bmod 3233 = 1391$. Verify: $1391^{17} \bmod 3233 = 100$ ✓.
+
+Handbook example: $p = 29, q = 41$, $N = 1189$, $\varphi = 1120$, $e = 487$, $d = 23$. Then $74^{487} \bmod 1189 = 982$ and $982^{23} \bmod 1189 = 74$.
+
+</Callout>
+
+Try the examples above or your own small primes:
+
+<RsaToy />
+
+### CRT decryption
+
+The owner of the private key knows $p$ and $q$ and can use the CRT:
+
+<Formula title="RSA-CRT decryption (Garner recombination)">
+
+$$
+d_p = d \bmod (p-1),\quad d_q = d \bmod (q-1),\quad q_{\text{inv}} = q^{-1} \bmod p
+$$
+
+$$
+m_p = c^{d_p} \bmod p,\quad m_q = c^{d_q} \bmod q,\quad h = q_{\text{inv}}(m_p - m_q) \bmod p,\quad m = m_q + h\,q
+$$
+
+Example ($N = 3233$, $c = 2790$, $d = 2753$): $d_p = 53$, $d_q = 49$, $q_{\text{inv}} = 53^{-1} \bmod 61 = 38$.
+$m_p = 2790^{53} \bmod 61 = 4$, $m_q = 2790^{49} \bmod 53 = 12$, $h = 38 \cdot (4 - 12) \bmod 61 = 1$, $m = 12 + 1 \cdot 53 = 65$ ✓.
+
+</Formula>
+
+**Why about 4× faster?** Multiplication costs $\sim n^2$, so half-size moduli make each multiplication about 4× cheaper. The reduced exponents $d_p, d_q$ are half as long, so there are half as many multiplications. One half-size exponentiation therefore costs about $1/8$ of the full one, and two of them cost about $1/4$.
+
+<Callout type="danger" title="CRT and faults">
+
+If a fault corrupts one half (say $m_p$) of an RSA-CRT signature, the faulty result is still correct modulo $q$. A $\gcd$ of the difference with $N$ then reveals $q$. This is one of the *fault attacks* the slides list under implementation attacks. Implementations should verify results before releasing them.
+
+</Callout>
+
+### Choosing e and d
+
+- **Small $e$** gives fast encryption and verification. The Handbook gives an example: with a 3072-bit $N$ and $e = 3$, verification needs only 2 modular multiplications. Signing with a full-length $d$ needs on average 4608 (3072 squarings + about 1536 multiplications).
+- **But $e = 3$ is risky**: Håstad's broadcast attack (below) and Bleichenbacher's 2006 signature forgery. The lecture recommends $e = 65537 = 2^{16} + 1$. It has only two 1-bits, so it costs 16 squarings plus 1 multiplication.
+- **$d$ must be large**: $d > N^{1/4}$, otherwise the **Wiener attack** recovers it. Boneh–Durfee extends the attack to larger $d$. Never choose a small $d$ to speed up decryption. Use the CRT instead.
+
+<KeyPoints>
+
+- $N = pq$, $\varphi = (p-1)(q-1)$, $\gcd(e, \varphi) = 1$, $d = e^{-1} \bmod \varphi$.
+- $c = m^e$, $m = c^d$, $s = H(m)^d$, verify $s^e = H(m)$ (mod $N$).
+- Correctness follows from $ed = 1 + k\varphi$, Fermat's little theorem and the CRT.
+- CRT decryption is about 4× faster. Keep $d$ large ($d > N^{1/4}$, Wiener). Use $e = 65537$.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-04", "public-key-23", "public-key-24", "public-key-29", "public-key-33"]} />
+
+## Generating primes
+
+### How many tries?
+
+By the prime number theorem, about $1/\ln x$ of the numbers near $x$ are prime. To find a random $k$-bit prime by trial and error, you need on average about $k \ln 2$ candidates. For $k = 1024$ that is about 710, so primes are plentiful. Each candidate is first tested by **trial division** by small primes (up to $B \approx 10^3$–$10^6$). Only the survivors go to the expensive test.
+
+### Primality tests
+
+- **Fermat test.** For prime $p$ and $0 < a < p$: $a^{p-1} \equiv 1 \pmod p$. If $a^{n-1} \not\equiv 1$, then $n$ is certainly composite. Some composites pass anyway (**pseudoprimes**). **Carmichael numbers** such as $561 = 3 \cdot 11 \cdot 17$ pass for *every* base coprime to $n$.
+- **Miller–Rabin.** Write $n - 1 = 2^s r$ with $r$ odd. $n$ passes for base $a$ if $a^r \equiv 1$ or $a^{2^j r} \equiv -1 \pmod n$ for some $j < s$. A composite passes for at most 1/4 of the bases, so with $t$ independent random bases the error is $\le 4^{-t}$. For $t = 64$ the error is $\le 2^{-128}$.
+- **Baillie–PSW.** Miller–Rabin with base 2 plus a strong Lucas test. No composite is known that passes both.
+- **Provable primes.** Pocklington and Maurer constructions build $p$ so that $p-1$ (or $p+1$) has a known large factor, which yields a proof of primality. ECPP gives practical proofs with compact certificates.
+- **Deterministic: AKS (2002).** Polynomial time, $O((\log n)^6)$, but impractical.
+
+<Callout type="note" title="Primality testing vs prime generation (Handbook)">
+
+When candidates are **uniformly random**, the real error probability is far below $4^{-t}$. For example, $t = 6$ suffices for 1024-bit candidates at error $2^{-128}$. If the input may be **adversarial** (testing a number someone gave you), use the worst-case bound and pick something like $t = 64$. Albrecht et al. (2018) found libraries that used generation-level $t$ for testing, so they could be fooled by crafted composites.
+
+</Callout>
+
+### Prime types and generation methods
+
+<Compare title="Kinds of primes" left="Type" right="Meaning" rows={[
+  ["Probable prime", "passes Miller–Rabin, bounded error"],
+  ["Provable prime", "comes with a proof certificate, zero error"],
+  ["Strong prime", "$p-1$ or $p+1$ has a large prime factor"],
+  ["Safe prime", "$p = 2q + 1$ with $q$ prime"],
+]} />
+
+Generation methods: **random sampling** (generate, test, repeat), **incremental search** (start at a random point and increment until a prime is found), **Shawe–Taylor** (seeded construction), **Maurer + Pocklington** (constructions with proofs), **ECPP** (practical primality proofs).
+
+<KeyPoints>
+
+- About $k \ln 2$ random $k$-bit candidates per prime (≈ 710 for 1024 bits).
+- Fermat test is fooled by Carmichael numbers. Miller–Rabin has error $\le 4^{-t}$. Baillie–PSW has no known failure. AKS is deterministic but impractical.
+- Probable, provable, strong and safe primes. Random sampling vs incremental search.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-30", "public-key-32"]} />
+
+## Attacks on RSA
+
+The lecture groups attacks on public-key cryptography into three classes:
+
+1. **Number-theoretic attacks** exploit the algebraic structure of the keys, which is why sizes must be large (above 1024 bits). RSA: factor $N$, or exploit relations and partial information. DL: compute discrete logs by collision search.
+2. **Implementation attacks:** side channels (timing, cache, power/EM, faults). **RNG failures:** RSA tends to suffer *one big leak* (ROCA), while ECDSA/DSA suffer *many small leaks* (Minerva).
+3. **Protocol attacks:** padding oracles, invalid-curve points, weak parameters.
+
+### Factoring
+
+Recovering $p, q$ from $N$ is the main attack. Knowing $\varphi(N)$ or $d$ is *equivalent knowledge*: from $\varphi(N)$ you can factor, and from $d$ you can recover a multiple of $\varphi(N)$ and then the factors.
+
+- **Trial division** is fully exponential.
+- **Random squares / quadratic sieve / NFS** all look for $x^2 \equiv y^2 \pmod N$ with $x \not\equiv \pm y$. Then $\gcd(x - y, N)$ is a factor. The **General Number Field Sieve (GNFS)** is the best known method, $L_N[1/3, 1.923]$.
+- **ECM** (Lenstra's elliptic curve method) is fast when $N$ has a **small** prime factor. That is why RSA primes have **equal size**.
+
+| Record | Year | Effort (slides) |
+|---|---|---|
+| RSA-129 (426 bits), quadratic sieve | 1994 | (Handbook) |
+| 768 bits, GNFS | 2009 | ~1500–2000 core-years |
+| 795 bits, GNFS | 2019 | ~1000 core-years |
+| 829 bits, GNFS | 2020 | ~2700–2900 core-years |
+| 896 bits (RSA-896) | Sep 2026 | the slide notes jokingly that Claude "did not break it" but helped with management/implementation |
+
+Security today (NIST): **1024-bit RSA is not acceptable for new use** (SP 800-131A). **2048 bits is the minimum for new deployments.**
+
+<Callout type="note" title="Slides vs Handbook: 795-bit record">
+
+The slides date the 795-bit factorization to 2019. The Handbook cites Boudot et al. 2020 (the paper was published in 2020). The same team also solved a **795-bit discrete logarithm** modulo a prime, which the Handbook says is still the DLP record. Both sources agree that 896 bits is the 2026 factoring record.
+
+</Callout>
+
+### Small or partially known values
+
+<Compare title="Number-theoretic RSA attacks" left="Attack" right="Condition / idea" rows={[
+  ["Wiener, Boneh–Durfee", "small private exponent $d$ ($d < N^{1/4}$ for Wiener)"],
+  ["Coppersmith", "partially known primes (ROCA), partially known plaintext, related messages"],
+  ["Håstad broadcast", "small $e$, **no padding**, same $m$ sent to $e$ recipients"],
+  ["Cross-moduli GCD", "weak prime generation ⇒ two moduli share a prime ⇒ $\\gcd(N_1, N_2) = p$"],
+  ["Common modulus", "same $N$, two coprime exponents, same $m$ ⇒ $m = c_1^a c_2^b$"],
+]} />
+
+<Formula title="Håstad broadcast attack (e = 3)">
+
+$c_i = m^3 \bmod N_i$ for three pairwise coprime moduli. CRT gives $X \equiv m^3 \pmod{N_1N_2N_3}$. Since $m < N_i$, $m^3 < N_1N_2N_3$, so $X = m^3$ **over the integers**, and $m = \sqrt[3]{X}$ is an ordinary cube root.
+
+Example: $m = 20$, $N = (55, 391, 1189)$ (all with $\gcd(3, \varphi) = 1$). $c = (25, 180, 866)$. CRT gives $X = 8000 = 20^3$, so $m = 20$.
+
+</Formula>
+
+<Formula title="Common modulus attack">
+
+Same $m$ encrypted under $(N, e_1)$ and $(N, e_2)$ with $\gcd(e_1, e_2) = 1$. Extended Euclid gives $a e_1 + b e_2 = 1$, and then
+
+$$ c_1^{a} c_2^{b} = m^{a e_1 + b e_2} = m \pmod N $$
+
+(a negative exponent means using the inverse of $c_i$). Example: $N = 3233$, $e_1 = 17$, $e_2 = 7$, $m = 65$, so $c_1 = 2790$ and $c_2 = 1317$. Since $17 \cdot (-2) + 7 \cdot 5 = 1$, we get $c_1^{-2} c_2^{5} \bmod 3233 = 65$. Users must never share a modulus. Also, anyone who knows one $(e, d)$ pair for $N$ can factor $N$.
+
+</Formula>
+
+### Key patterns and ROCA
+
+Svenda et al., *The Million-Key Question – Investigating the Origins of RSA Public Keys* (CRoCS, MUNI), studied keys from many libraries and smartcards. Each implementation generates primes with its own biases:
+
+- **Small leaks.** Private primes may have no small factors in $p-1, q-1$, a fixed size of the largest factor, limited most significant bits (MSB), or $p \equiv q \equiv 3 \pmod 4$. The public $N$ may have limited MSB or $N \equiv 1 \pmod 4$. These leaks let anyone **classify the origin of a key** (fingerprint the vendor or library), distinguish keys from random, and target audits and attacks.
+- **Big leak: ROCA** (2017, Infineon RSA library). The primes had such a special structure that a **fast fingerprint from the public modulus** was possible, and Coppersmith's method gave **practical factorization** for many key sizes, including 2048 bits. It was a real-world break that hit, for example, national ID cards and TPMs.
+
+### Timing and other side channels
+
+In square-and-multiply the extra multiplication happens only for 1-bits of $d$, so **runtime reveals the secret**. Sources of data-dependent work include small values, special values (multiply by 0, power of 1) and if-statements.
+
+**Countermeasure: the same work for every secret.** Use fixed-window or always-multiply exponentiation, uniform memory access, constant-time reduction, the same operations on both branch paths, and masking or blinding of intermediate results.
+
+**Other side channels:** EM, acoustic and power analysis (SPA, DPA) can recover keys. Cache and branch-predictor attacks include Prime+Probe and Flush+Reload. Transient-execution attacks include Spectre and Meltdown.
+
+<Timeline items={[
+  { year: "1998", title: "Bleichenbacher", text: "Padding-oracle chosen-ciphertext attack on PKCS#1 v1.5 encryption in SSL." },
+  { year: "2001", title: "Manger", text: "CCA against RSA-OAEP implementations that leak *why* decoding failed." },
+  { year: "2006", title: "Bleichenbacher (signatures)", text: "Key-only forgery of PKCS#1 v1.5 signatures with $e = 3$ against lax parsers." },
+  { year: "2012", title: "Shared primes", text: "Large Internet scans find many RSA moduli sharing primes due to bad RNGs; a GCD factors them." },
+  { year: "2017", title: "ROCA", text: "Infineon RSA keys fingerprinted and factored from the public modulus." },
+  { year: "2019", title: "Minerva", text: "Timing leaks the bit length of ECDSA nonces ⇒ lattice attack recovers keys." },
+]} />
+
+<KeyPoints>
+
+- GNFS is the best general factoring method. Records reach 829 bits (2020) and 896 bits (2026). 1024 bits is not acceptable for new use, 2048 is the minimum.
+- Small $d$ → Wiener/Boneh–Durfee. Small $e$ without padding → Håstad. Partial knowledge → Coppersmith (ROCA). Bad RNG → shared primes via GCD. Shared $N$ → common modulus attack.
+- Implementation biases fingerprint key origin (Million-Key Question). ROCA was the big leak.
+- Square-and-multiply leaks through timing and power. Use constant-time, always-multiply code or a Montgomery ladder, plus blinding.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-14", "public-key-41", "public-key-46", "public-key-52"]} />
+
+## Padding and secure RSA encryption
+
+### Why textbook RSA is broken
+
+Even if the RSA problem is hard, **basic ("textbook") RSA** has several problems:
+
+- **Deterministic.** The same $m$ always gives the same $c$. An attacker encrypts likely plaintexts with the public key and compares the results (**dictionary attack**). There is no semantic security.
+- **Malleable** (multiplicative structure). $c_1 c_2$ decrypts to $m_1 m_2$. Example with $N = 3233$, $e = 17$: $c(2) = 1752$, $c(3) = 1211$, and $1752 \cdot 1211 \bmod 3233 = 824$ decrypts to $6$.
+- **Chosen-ciphertext attack by blinding.** To decrypt a target $c^*$, the attacker picks $x$ and asks for the decryption of $c = c^* x^e$. The answer is $m^* x$, and dividing by $x$ gives $m^*$. Example: $c^* = 2790$ ($m^* = 65$), $x = 2$, $c = 3017$, which decrypts to $130$, and $130 / 2 = 65$.
+- **No integrity**, and if $m^e < N$ the "encryption" is just an integer power that anyone can take the root of.
+
+The fix is **padding**. It hides the structure (adds randomness) and adds an **integrity check**: badly formatted plaintexts are rejected, so an attacker cannot build valid ciphertexts without knowing the plaintext.
+
+### Security notions
+
+<Definition term="Semantic security">
+
+An adversary learns nothing about the plaintext of a challenge ciphertext except its length. This requires **randomized** encryption.
+
+</Definition>
+
+<Definition term="IND-CCA2">
+
+**Indistinguishability under adaptive chosen-ciphertext attack.** The adversary gets the public key and a decryption oracle. She chooses $m_0, m_1$ of equal length and receives $c^* = \text{Enc}(m_b)$ for a random bit $b$. She may continue querying the oracle on anything except $c^*$, and wins if she guesses $b$ with probability noticeably better than $1/2$. ("2" means queries are allowed after the challenge. IND-CCA1 forbids them.) A public-key encryption scheme is considered **secure** if it is IND-CCA2. This is equivalent to semantic security under CCA.
+
+</Definition>
+
+### PKCS#1 v1.5 encryption
+
+The plaintext block has length $k$ = byte length of $N$:
+
+```text
+00 | 02 | PS (≥ 8 random NON-ZERO bytes) | 00 | message (≤ k − 11 bytes)
+```
+
+The leading `00` makes the integer smaller than $N$. `02` marks the encryption type. The random PS defeats dictionary attacks. The `00` separator allows parsing. The format has **too little structure**: a random ciphertext decrypts to something that starts with `00 02` with non-negligible probability.
+
+<Definition term="Bleichenbacher's attack (1998)">
+
+An **adaptive chosen-ciphertext attack** on PKCS#1 v1.5 encryption. The attacker only needs a **padding oracle**: a server that reveals (through an error message, a different alert, or timing) whether a ciphertext decrypts to a correctly formatted `00 02 …` block. By sending many ciphertexts $c^* s^e \bmod N$ for chosen $s$ and learning which ones are "valid", the attacker **progressively narrows the interval** containing $m^* s$ and finally recovers $m^*$.
+
+</Definition>
+
+<Callout type="history" title="SSL and Bleichenbacher">
+
+In 1998 PKCS#1 v1.5 encryption was the default key-transport method in SSL, so Bleichenbacher's attack let an attacker recover the pre-master secret of a recorded session. Protocol-level mitigation: the receiver never reveals whether the padding was valid. For example, it continues with a random key, and the client must prove knowledge of the plaintext (a MAC/Finished message) before any distinguishable reaction. Variants of the attack keep reappearing (ROBOT, 2017). Lecture advice: **avoid PKCS#1 v1.5 encryption in new designs and use OAEP.**
+
+</Callout>
+
+### RSA-OAEP
+
+**Optimal Asymmetric Encryption Padding** (Bellare–Rogaway, RFC 8017) is a randomized encoding built from a hash and a mask generation function (MGF). It works like a two-round Feistel network: a random seed masks the data block, and the masked data block masks the seed.
+
+```mermaid
+flowchart LR
+  DB["DB = lHash, PS, 01, M"] --> X1(("XOR"))
+  S["random seed"] --> G1["MGF"] --> X1
+  X1 --> MDB["maskedDB"]
+  MDB --> G2["MGF"] --> X2(("XOR"))
+  S --> X2
+  X2 --> MS["maskedSeed"]
+  MS --> EM["EM = 00, maskedSeed, maskedDB"]
+  MDB --> EM
+  EM --> ENC["c = EM^e mod N"]
+```
+
+Properties:
+- **Randomized**, so semantically secure.
+- **IND-CCA2** secure (under the RSA assumption, with the hash modelled as a random oracle).
+- Decoding must **reject uniformly**: the same error, the same timing, no information about *why* it failed. Otherwise **Manger's attack (2001)** applies.
+- Needs a constant-time, side-channel-resistant implementation.
+
+### RSA-KEM
+
+A **key encapsulation mechanism** (KEM) does not encrypt a message. It produces a fresh shared key together with its "encapsulation":
+
+<Formula title="RSA-KEM (Shoup)">
+
+Encapsulate: pick random $r \in [0, N-1]$, send $c = r^e \bmod N$, key $k = \mathrm{KDF}(r)$.
+Decapsulate: $r = c^d \bmod N$, $k = \mathrm{KDF}(r)$.
+
+</Formula>
+
+There is no formatting to check, so there is no padding oracle. The Handbook calls RSA-KEM the **preferred** option because it is simpler to implement than PKCS#1 v1.5 or OAEP.
+
+<Compare title="RSA encryption paddings" left="PKCS#1 v1.5" right="RSA-OAEP" rows={[
+  ["Format", "`00 02 PS 00 M`, PS ≥ 8 random non-zero bytes", "`00 maskedSeed maskedDB`, hash + MGF masking"],
+  ["Randomized", "yes", "yes"],
+  ["Security", "no proof; padding-oracle CCA (Bleichenbacher 1998)", "provably IND-CCA2 (random oracle model)"],
+  ["Pitfall", "any validity leak = oracle", "must reject uniformly (Manger 2001)"],
+  ["Use today", "legacy only, avoid in new designs", "recommended (or RSA-KEM)"],
+]} />
+
+<KeyPoints>
+
+- Textbook RSA is deterministic (dictionary attack), malleable ($c_1c_2 \mapsto m_1m_2$) and open to CCA by blinding.
+- Goal: IND-CCA2, which requires randomized, non-malleable encryption.
+- PKCS#1 v1.5 `00 02 PS 00 M` is vulnerable to Bleichenbacher's padding oracle (1998).
+- OAEP is randomized, IND-CCA2 and needs uniform rejection. RSA-KEM is the simplest option.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-05", "public-key-06", "public-key-09", "public-key-38"]} />
+
+## RSA signatures
+
+### Hash, pad, then sign
+
+Signing $s = m^d$ directly on the message is insecure:
+
+- **Existential forgery (key-only):** pick any $s$ and set $m = s^e \bmod N$. Then $(m, s)$ is valid (though $m$ is random-looking).
+- **Multiplicative forgery (chosen message):** from signatures $s_1, s_2$ on $m_1, m_2$ you get $s_1 s_2$, a valid signature on $m_1 m_2$.
+- Long messages do not fit below $N$.
+
+Hashing removes the algebraic structure and handles arbitrary lengths. A 256-bit hash is still much shorter than a 2048-bit modulus, and **short** values allow chosen-message forgeries faster than factoring (Desmedt–Odlyzko). So the hash is **padded to the full modulus length**.
+
+### Signature paddings from the lecture
+
+<Formula title="Three RSA signature encodings μ(M)">
+
+- **ANSI X9.31:** $\mu(M) = \texttt{6b bb … bb ba} \,\|\, \text{Hash}(M) \,\|\, \texttt{3x cc}$, where $x = 3$ for SHA-1 and $x = 1$ for RIPEMD-160.
+- **PKCS#1 v1.5** (RFC 3447): $\mu(M) = \texttt{00 01 ff … ff 00} \,\|\, \text{HashAlgID} \,\|\, \text{Hash}(M)$. Deterministic.
+- **PSS** (Probabilistic Signature Scheme): $\mu(M) = \texttt{00} \,\|\, H \,\|\, G(H) \oplus [\text{salt} \,\|\, \texttt{00…00}]$, where $H = \text{Hash}(\text{salt}, M)$, the salt is random and $G$ is a mask generation function.
+
+</Formula>
+
+The signature is $s = \mu(M)^d \bmod N$. To verify, compute $s^e \bmod N$, parse it, and compare with a freshly computed hash.
+
+<Callout type="history" title="Bleichenbacher's signature forgery (2006)">
+
+Many PKCS#1 v1.5 verifiers checked `00 01 FF…FF 00 HashID hash` but did **not** check that the hash was at the *end* of the block, so garbage could follow it. With $e = 3$ and a 3072-bit modulus, an attacker can compute a number $s$ whose cube (over the integers, without any reduction mod $N$) starts with the correct prefix followed by junk. This is a **key-only forgery** for any message, made without the private key. Fixes: check that nothing follows the hash (strict parsing or re-encode and compare), or use $e = 65537$.
+
+</Callout>
+
+### RSA-PSS and RSA-FDH
+
+- **RSA-FDH (Full Domain Hash):** $s = H(m)^d \bmod N$, where $H$ maps onto the whole range $[0, N-1]$ (built, for example, from SHA-256 with a counter). It has a security proof in the random-oracle model.
+- **RSA-PSS:** randomized with a salt. The verifier recovers the salt from the masked part and checks that all components are consistent. A forger who picks $s$ first and computes $M = s^e$ will almost never produce a consistent block. PSS has a tight security proof (EUF-CMA, assuming RSAP is hard and the hash behaves like a random function) and is the recommended RSA signature scheme.
+
+<Callout type="note" title="Handbook remark">
+
+The PSS shown in the Handbook follows Bellare–Rogaway's original paper. The standardized RFC 8017 version "differs significantly". The slide formula $\texttt{00} \| H \| G(H) \oplus [\text{salt} \| 00\ldots]$ is closer to the standard layout. The exam needs the idea: random salt, hash binding message and salt, mask generation function, full-length encoding.
+
+</Callout>
+
+<KeyPoints>
+
+- Never sign raw messages. Without hashing you get existential forgery ($m = s^e$) and multiplicative forgery.
+- Pad the hash to the modulus length: X9.31, PKCS#1 v1.5 (`00 01 FF..FF 00 ID H`), PSS (salted and randomized, provably secure).
+- Bleichenbacher 2006: $e = 3$ plus a lax v1.5 parser allows forgery. Parse strictly and use $e = 65537$.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-47", "public-key-12"]} />
+
+## Diffie–Hellman and ElGamal
+
+### Merkle puzzles (Handbook)
+
+Merkle's 1974 idea was the first public-key key establishment. Alice sends $N$ puzzles, each taking $t$ steps to solve. Puzzle $i$ hides a serial number $n_i$ and a key $k_i$. Bob solves **one** random puzzle and sends back its serial number. An eavesdropper does not know which puzzle Bob solved and must solve on average $N/2$ of them. With $N = 2^{40}$ puzzles of $t = 2^{39}$ expected steps each (40-bit keys), Alice and Bob spend about $2^{40}$ steps, while the eavesdropper needs about $2^{78}$. That is only a *quadratic* gap, but it proved the concept.
+
+### Diffie–Hellman key agreement
+
+Domain parameters: a large prime $p$, a generator $g$ of $\mathbb{Z}_p^*$ (or of a large prime-order subgroup), and a KDF.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  Note over A: random a, A = g^a mod p
+  Note over B: random b, B = g^b mod p
+  A->>B: A
+  B->>A: B
+  Note over A: K = B^a mod p
+  Note over B: K = A^b mod p
+  Note over A,B: shared K = g^ab mod p, session key k = KDF(K)
+```
+
+<Formula title="Diffie–Hellman">
+
+$$
+K = B^a = (g^b)^a = g^{ab} = (g^a)^b = A^b \pmod p
+$$
+
+Toy example: $p = 23$, $g = 5$, $a = 6$, $b = 15$. Then $A = 5^6 \bmod 23 = 8$, $B = 5^{15} \bmod 23 = 19$, and $K = 19^6 \bmod 23 = 8^{15} \bmod 23 = 2$.
+
+Handbook exercise: $p = 367$, $g = 6$, $x = 124$, $y = 293$ gives $X = 279$, $Y = 12$, $K = 208$.
+
+</Formula>
+
+An eavesdropper sees $g^a, g^b$ and must compute $g^{ab}$ (the DH problem). The best known way is to solve the DLP. Use the toy below to compute both sides of the exchange, then switch on the man-in-the-middle option to see what an *active* attacker does:
+
+<DiffieHellmanToy />
+
+### Man-in-the-middle
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant E as Eve
+  participant B as Bob
+  A->>E: g^a
+  E->>B: g^e
+  B->>E: g^b
+  E->>A: g^e
+  Note over A,E: K1 = g^ae
+  Note over E,B: K2 = g^be
+  Note over E: decrypts with K1, re-encrypts with K2
+```
+
+<Callout type="exam" title="Typical exam question: MITM on DH">
+
+**Attack:** Eve replaces both public values with her own. Alice and Bob end up with *different* keys, both known to Eve, who relays and reads (or modifies) all traffic. **Cause:** the public values are not authenticated. **Fix:** authenticate them. Each party signs $(g^a, g^b, \text{ID of the peer})$ with a long-term key certified by a CA (authenticated DH, STS-style, as in TLS). Unauthenticated DH protects only against **passive** attackers.
+
+</Callout>
+
+**Ephemeral vs static DH.** If $a, b$ are fresh per session and deleted afterwards, a later compromise of the long-term signing keys does not reveal past session keys. This is **forward secrecy**, and it is why the lecture lists "key distribution (forward secrecy of symmetric session keys)" as a separate use of PKC. RSA key transport does *not* give forward secrecy: whoever later obtains the RSA private key can decrypt every recorded session key.
+
+**Prime-order subgroups.** Schnorr proposed working in a subgroup of prime order $q$ (with $q \mid p - 1$) instead of all of $\mathbb{Z}_p^*$. Private keys are then in $[1, q-1]$. DSA uses the same structure.
+
+### ElGamal encryption
+
+ElGamal is DH used as encryption. Bob's long-term key is $y = g^x$. The sender performs an ephemeral DH with it and uses the result as a multiplicative mask:
+
+<Formula title="ElGamal encryption">
+
+Keys: private $x$, public $y = g^x \bmod p$.
+Encrypt $m$: random $k$, $\;c_1 = g^k \bmod p,\; c_2 = m \cdot y^k \bmod p$.
+Decrypt: $m = c_2 \cdot (c_1^x)^{-1} \bmod p$.
+
+Toy example: $p = 23$, $g = 5$, $x = 6$, so $y = 8$. Encrypt $m = 10$ with $k = 3$: $c_1 = 10$, $c_2 = 10 \cdot 8^3 \bmod 23 = 14$. Decrypt: $c_1^x = 10^6 \bmod 23 = 6$, $6^{-1} = 4$, $14 \cdot 4 = 56 \equiv 10$ ✓.
+
+</Formula>
+
+ElGamal is **randomized** (fresh $k$ each time), so it is not deterministic like textbook RSA. The ciphertext is twice as long as the plaintext. Like RSA it is **multiplicatively malleable**: $(c_1, 2c_2)$ decrypts to $2m$. ECIES (below) is the modern, CCA-secure hybrid descendant.
+
+<KeyPoints>
+
+- DH: $A = g^a$, $B = g^b$, $K = g^{ab}$. Security relies on DH/DLP. Unauthenticated DH resists passive attackers only.
+- MITM: Eve substitutes her own values. Fix: sign the exchanged values (certificates).
+- Ephemeral DH gives forward secrecy. RSA key transport does not.
+- ElGamal: $c = (g^k, m y^k)$. Randomized, ciphertext twice as long, malleable.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-08", "public-key-25", "public-key-31", "public-key-39"]} />
+
+## Digital signatures
+
+### What a signature must provide
+
+**Message authentication** covers three things: protecting the **integrity** of a message, validating the **identity of the originator**, and **non-repudiation of origin** for dispute resolution. The lecture lists four ways to achieve it: message "encryption", a MAC, authenticated encryption, and asymmetric cryptography (signatures).
+
+<Definition term="Digital signature">
+
+A value computed from a message and the signer's **private key**. Anyone with the signer's authentic **public key** can verify it. It provides data integrity, data-origin authentication and **non-repudiation**.
+
+</Definition>
+
+<Definition term="Non-repudiation">
+
+The signer cannot later deny having signed. The receiver can convince a **third party** (a judge) because only the signer holds the signing key. A MAC cannot provide this: the receiver shares the key and could have produced the tag himself.
+
+</Definition>
+
+Requirements for a digital signature (lecture):
+
+- it must **depend on the message** being signed;
+- it must use **information unique to the sender**, to prevent both forgery and denial;
+- it must be relatively **easy to produce**, and easy to **recognize and verify**;
+- it must be **computationally infeasible to forge**, both by building a new message for an existing signature and by building a fraudulent signature for a given message;
+- it must be practical to **store**.
+
+<Compare title="MAC vs digital signature" left="MAC" right="Digital signature" rows={[
+  ["Key", "one shared secret key", "private signing key / public verification key"],
+  ["Who can verify", "only key holders", "anyone with the public key (public verifiability)"],
+  ["Who can create", "every key holder (sender **and** receiver)", "only the private-key owner"],
+  ["Non-repudiation", "no (deniable)", "yes"],
+  ["Speed / size", "fast, short tag", "slow, larger (RSA 256+ B, ECDSA 64 B)"],
+  ["Typical use", "session traffic integrity", "certificates, software updates, documents, authenticating DH values"],
+]} />
+
+### Security definition: EUF-CMA
+
+<Definition term="Existential unforgeability under chosen-message attack (EUF-CMA)">
+
+The adversary gets the public key and a **signing oracle**, so she can obtain signatures on any messages she chooses. She wins if she outputs a valid signature on **any new** message (one she did not submit to the oracle), even a meaningless one. A signature scheme is secure if no efficient adversary wins with non-negligible probability.
+
+</Definition>
+
+### Direct signatures, and sign-then-encrypt
+
+**Direct (basic) digital signatures** involve only the sender and the receiver. The receiver is assumed to have the sender's public key. The sender signs the whole message or its hash with her private key, and may additionally encrypt with the receiver's public key. Security depends on the sender's private key: if it is stolen, the signatures become worthless, which is why revocation and timestamps exist.
+
+Public-key **encryption alone** says nothing about who sent the message, because anyone can encrypt with Bob's public key. To get both secrecy and authentication, Alice **signs with her private key first, then encrypts** for Bob. This costs two public-key operations. If Alice encrypted first and signed the ciphertext, an attacker could strip her signature and replace it with his own, and the signature would not show that Alice knew the plaintext.
+
+In practice the Handbook combines both with **hybrid** cryptography:
+
+1. $s = \text{Sign}_{A}(m)$ (sign the plaintext).
+2. Random $k$, $c_1 = \text{Enc}_{B}(k)$, $c_2 = \text{AES-GCM}_k(m, s)$.
+3. Bob decrypts $k$, decrypts and checks $c_2$, then verifies $s$. He can later show any judge that Alice signed $m$.
+
+### Signatures with appendix vs message recovery
+
+<Compare title="Signature scheme types" left="With appendix" right="With message recovery" rows={[
+  ["Verification input", "message **and** signature", "signature only; message is recovered from it"],
+  ["Examples", "DSA, ElGamal, Schnorr (ECDSA, EdDSA)", "pure RSA, Rabin, Nyberg–Rueppel"],
+  ["Conversion", "–", "becomes an appendix scheme by signing a **hash** of the message"],
+]} />
+
+### Distributing public keys
+
+A signature is only meaningful if the verifier has the **authentic** public key. Otherwise Eve substitutes her own key and Bob accepts her forgeries (the same issue as MITM). Methods: **public announcement**, a **publicly available directory**, a **public-key authority**, and **public-key certificates**. A **Certification Authority (CA)** signs (identity, public key, …). Users only need the CA's public key, which is usually embedded in browsers and operating systems. The CA never sees users' private keys. Details are in the PKI chapter.
+
+<KeyPoints>
+
+- Signatures provide integrity, origin authentication and **non-repudiation**, with public verifiability. MACs provide no non-repudiation.
+- Security notion: EUF-CMA (signing oracle, forge any new message).
+- To combine secrecy and authentication: **sign, then encrypt**. In practice use hybrid encryption with an AEAD.
+- Appendix schemes (DSA, Schnorr) vs message-recovery schemes (RSA, Rabin). Hash-then-sign converts the second into the first.
+- Authentic public keys come from certificates and CAs.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-13", "public-key-15", "public-key-36", "public-key-51"]} />
+
+## DSA, ECDSA and EdDSA
+
+### DSS and DSA
+
+The **Digital Signature Standard (DSS)** is the US government standard. **DSA** is the algorithm in it. It was designed by NIST and the NSA (David Kravitz) and is a variant of the ElGamal and Schnorr schemes. Its security relies on the **discrete logarithm** problem. Facts from the lecture:
+
+- published as FIPS 186 (the slides say **1991**), revised in 1993, 1996, 2000 and then as FIPS 186-4;
+- uses SHA, later SHA-2;
+- since FIPS 186-2 (2000) the standard also includes RSA and elliptic-curve (ECDSA) variants;
+- **signature only**, with a **320-bit signature** ($r, s$ of 160 bits each in the original);
+- modulus sizes 512–3072 bits. The original DSA allowed multiples of 64 between 512 and 1024. NIST SP 800-57 recommends 2048 bits for keys used beyond 2010 and 3072 beyond 2030;
+- signatures are **smaller** than RSA signatures, and signing is faster.
+
+<Callout type="note" title="Slides vs Handbook on DSS dates">
+
+The slides say FIPS 186 was published in 1991 and call FIPS 186-4 the current version. The official revisions are FIPS 186-1 (1998), 186-2 (2000), 186-3 (2009) and 186-4 (2013). The Handbook says DSA was standardized in **1994** (the 1991 date is when it was proposed), ECDSA in **2000**, and that the current standard is **FIPS 186-5 (2023)**, which **disallows DSA for generating new signatures**. EdDSA (Ed25519/Ed448) was added in 186-5.
+
+</Callout>
+
+<Formula title="DSA">
+
+Parameters: primes $p$ and $q$ with $q \mid p-1$, $g$ of order $q$, hash $H$. Private key $x \in [1, q-1]$, public key $y = g^x \bmod p$.
+
+Sign: fresh secret random $k \in [1, q-1]$,
+$$ r = (g^k \bmod p) \bmod q, \qquad s = k^{-1}\big(H(m) + x r\big) \bmod q $$
+
+Verify: $w = s^{-1} \bmod q$, $u_1 = H(m) w$, $u_2 = r w$, and accept iff $(g^{u_1} y^{u_2} \bmod p) \bmod q = r$.
+
+</Formula>
+
+### ECDSA
+
+ECDSA is DSA on an elliptic-curve group of prime order $n$ with generator $P$ (for example P-256 with SHA-256). Private key $a$, public key $A = aP$.
+
+<Formula title="ECDSA">
+
+Sign hash $m = H(M)$: pick secret $k \in_R [1, n-1]$, $R = kP$, $r = x(R) \bmod n$ (if $r = 0$ retry),
+$$ s = k^{-1}(m + a r) \bmod n \quad(\text{if } s = 0 \text{ retry}) $$
+Signature $(r, s)$.
+
+Verify: check $1 \le r, s \le n-1$. Compute $u_1 = m s^{-1}$, $u_2 = r s^{-1} \bmod n$, $V = u_1 P + u_2 A$. Accept iff $x(V) \bmod n = r$.
+
+Why it works: $k \equiv s^{-1}(m + ar) = u_1 + u_2 a$, so $V = u_1 P + u_2 aP = kP = R$.
+
+</Formula>
+
+<Callout type="example" title="ECDSA on a toy curve">
+
+Curve $E: Y^2 = X^3 + X + 4$ over $\mathbb{Z}_{23}$, $\#E = 29$ (prime), $P = (0, 2)$. Private key $a = 7$, so $A = 7P = (15, 6)$.
+Sign $m = 5$ with $k = 10$: $R = 10P = (22, 5)$, $r = 22$, $s = 10^{-1}(5 + 7 \cdot 22) \bmod 29 = 13$.
+Verify: $s^{-1} = 9$, $u_1 = 5 \cdot 9 = 45 \equiv 16$, $u_2 = 22 \cdot 9 = 198 \equiv 24$, and $16P + 24A = (22, 5)$, so $x = 22 = r$ ✓.
+
+</Callout>
+
+### Nonce reuse means key recovery
+
+The per-message secret $k$ (the **nonce**) is as sensitive as the private key:
+
+- If $k$ of a single signature leaks: $a = r^{-1}(k s - m) \bmod n$.
+- If $k$ is **reused** for two messages, both signatures have the same $r$, which is visible to anyone. Then we have two linear equations in two unknowns:
+
+<Formula title="Private key from a repeated nonce">
+
+$$
+s_1 \equiv k^{-1}(m_1 + ar), \qquad s_2 \equiv k^{-1}(m_2 + ar) \pmod n
+$$
+
+$$
+s_1 - s_2 \equiv k^{-1}(m_1 - m_2) \;\Rightarrow\; k = \frac{m_1 - m_2}{s_1 - s_2} \bmod n, \qquad a = \frac{k s_1 - m_1}{r} \bmod n
+$$
+
+Continuing the toy example, Alice also signs $m_2 = 12$ with the same $k = 10$ and gets $s_2 = 5$ (with $r = 22$ again).
+$k = (5 - 12)(13 - 5)^{-1} = 22 \cdot 8^{-1} = 22 \cdot 11 = 242 \equiv 10 \pmod{29}$.
+$a = (10 \cdot 13 - 5) \cdot 22^{-1} = 125 \cdot 4 \equiv 9 \cdot 4 = 36 \equiv 7 \pmod{29}$. The private key is recovered.
+
+</Formula>
+
+- Even **partial** information about $k$ across many signatures (a few biased bits, or the bit length leaked by timing) lets lattice attacks recover $a$ (Howgrave-Graham–Smart, Minerva, and Breitner–Heninger on Bitcoin/SSH keys).
+- Countermeasures: a uniformly random $k$ from a good RNG, deleted after use, or a **deterministic nonce** $k = H'(M, a)$ (**deterministic ECDSA**, RFC 6979).
+
+<Callout type="history" title="Sony PlayStation 3 (2010)">
+
+Sony signed PS3 firmware with ECDSA but used the **same $k$** for every signature. Attackers computed the private signing key with the formula above and could sign their own code as "Sony".
+
+</Callout>
+
+### Schnorr and EdDSA
+
+**Schnorr signature:** commitment $R = rP$, challenge $h = H(M, R)$, response $s = r + a h \bmod n$. Verify that $sP = R + hA$.
+
+**EdDSA** (Ed25519 = EdDSA on Edwards25519 with SHA-512, RFC 8032, FIPS 186-5) is Schnorr with these design choices:
+
+- a **deterministic nonce** $r = H(\text{second half of } H(k), M)$, so no RNG is needed at signing time;
+- $h = H(R, A, M)$ includes the public key, which prevents attacking many keys at once;
+- since $R$ is hashed together with $M$, **collision resistance of $H$ is not required** (unlike ECDSA; HashEdDSA, which pre-hashes, does need it again);
+- twisted Edwards curves have **complete addition formulas** (no special cases), which makes constant-time, branch-free, side-channel-resistant implementations easier.
+
+<Compare title="ECDSA vs EdDSA" left="ECDSA" right="EdDSA (Ed25519)" rows={[
+  ["Basis", "DSA/ElGamal on a Weierstrass curve (P-256, secp256k1)", "Schnorr on a twisted Edwards curve (Edwards25519)"],
+  ["Nonce", "random per signature (or RFC 6979 deterministic)", "always deterministic $r = H(\\text{secret}, M)$"],
+  ["Nonce failure", "reuse or bias ⇒ private key recovery", "no RNG at signing ⇒ this failure mode is avoided"],
+  ["Hash requirement", "collision resistance needed", "collision resistance not needed"],
+  ["Implementation", "special cases, harder to make constant-time", "complete formulas, constant-time by design"],
+]} />
+
+<KeyPoints>
+
+- DSA: $r = (g^k \bmod p) \bmod q$, $s = k^{-1}(H(m) + xr) \bmod q$. 320-bit signatures. Disallowed for new signatures in FIPS 186-5.
+- ECDSA: $R = kP$, $r = x(R) \bmod n$, $s = k^{-1}(m + ar)$. Verify with $u_1P + u_2A$.
+- Reusing $k$ gives $k = (m_1 - m_2)/(s_1 - s_2)$ and $a = (ks_1 - m_1)/r$ (PS3). Partial leaks lead to lattice attacks (Minerva).
+- EdDSA/Ed25519: Schnorr-based, deterministic nonce, complete formulas, constant-time.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-10", "public-key-26", "public-key-40", "public-key-50"]} />
+
+## Elliptic curves
+
+### The curve and its points
+
+<Definition term="Elliptic curve (short Weierstrass form)">
+
+Over a field $F$ of characteristic $\ne 2, 3$ (for us $F = \mathbb{Z}_p$, $p \ge 5$ prime):
+$E: Y^2 = X^3 + aX + b$ with $4a^3 + 27b^2 \ne 0$ (no repeated roots).
+$E(F)$ is the set of solutions $(x, y)$ **plus a point at infinity** $\infty$, which acts as the identity element.
+
+</Definition>
+
+Over the real numbers the curve is a smooth graph. Over $\mathbb{Z}_p$ it is a scattered set of points with no visible shape. Example: $E: Y^2 = X^3 + X + 6$ over $\mathbb{Z}_{11}$ has 13 points: $\infty, (2,4), (2,7), (3,5), (3,6), (5,2), (5,9), (7,2), (7,9), (8,3), (8,8), (10,2), (10,9)$.
+
+<Formula title="Hasse's theorem">
+
+$$ (\sqrt{p} - 1)^2 \le \#E(\mathbb{Z}_p) \le (\sqrt{p} + 1)^2 $$
+
+So $\#E \approx p$: a 256-bit prime gives about $2^{256}$ points. Counting points exactly is done with Schoof's algorithm and its improvement SEA, which takes minutes for cryptographic sizes.
+
+</Formula>
+
+### The group law
+
+**Geometric intuition (chord and tangent).** Draw the line through $P$ and $Q$. It meets the curve in a third point $T$. Reflect $T$ across the x-axis to get $P + Q$. For $P = Q$ use the tangent line. If the line is vertical ($Q = -P$), the sum is $\infty$.
+
+<Formula title="Point addition and doubling on Y² = X³ + aX + b">
+
+- $P + \infty = P$. $-P = (x, -y)$. $P + (-P) = \infty$.
+- **Addition** ($P \ne \pm Q$): $\lambda = \dfrac{y_2 - y_1}{x_2 - x_1}$.
+- **Doubling** ($P = Q$, $y_1 \ne 0$): $\lambda = \dfrac{3x_1^2 + a}{2y_1}$.
+- In both cases: $x_3 = \lambda^2 - x_1 - x_2$ (with $x_2 = x_1$ for doubling) and $y_3 = \lambda(x_1 - x_3) - y_1$.
+
+All divisions are modular inverses mod $p$.
+
+</Formula>
+
+<Callout type="example" title="Point arithmetic on Y² = X³ + X + 6 over Z₁₁">
+
+**Addition** $(2,4) + (3,5)$: $\lambda = (5-4)/(3-2) = 1$. $x_3 = 1 - 2 - 3 = -4 \equiv 7$. $y_3 = 1 \cdot (2 - 7) - 4 = -9 \equiv 2$. Result $(7, 2)$.
+
+**Doubling** $2 \cdot (2,4)$: $\lambda = (3 \cdot 4 + 1)/(2 \cdot 4) = 13/8 \equiv 2 \cdot 8^{-1} = 2 \cdot 7 = 14 \equiv 3$. $x_3 = 9 - 4 = 5$. $y_3 = 3(2 - 5) - 4 = -13 \equiv 9$. Result $(5, 9)$.
+
+**Inverse:** $(2,4) + (2,7) = \infty$, since $7 \equiv -4$.
+
+</Callout>
+
+The lab below plots all points of these toy curves and evaluates the addition formulas for any two points you choose. The presets reproduce the examples above.
+
+<EcPointLab />
+
+With this addition $E(\mathbb{Z}_p)$ is an **abelian group** with identity $\infty$. Associativity is the hard part of the proof.
+
+### Scalar multiplication
+
+$kP = P + P + \dots + P$ ($k$ times) is the additive analogue of exponentiation. It is computed with **double-and-add**, the analogue of square-and-multiply, in $O(\log k)$ group operations. If $\#E = n$ is prime, every point $P \ne \infty$ generates the whole group: $nP = \infty$, and $k_1 P = k_2 P \iff k_1 \equiv k_2 \pmod n$.
+
+Example: $E: Y^2 = X^3 + X + 4$ over $\mathbb{Z}_{23}$, $\#E = 29$, $P = (0, 2)$. Then $2P = (13, 12)$, $3P = (11, 9)$, $7P = (15, 6)$, $26P = (11, 14)$, $28P = (0, 21) = -P$ and $29P = \infty$. The ECDLP instance "$Q = (11, 14)$, find $\ell$" has the answer $\ell = 26$.
+
+Double-and-add has the same key-dependent branch as square-and-multiply. Constant-time implementations use the **Montgomery ladder**, which always performs one addition and one doubling per bit, or uniform/complete formulas.
+
+### ECDLP attacks and security level
+
+- **Brute force:** compute $P, 2P, 3P, \dots$, which takes $O(n)$ operations.
+- **Baby-step giant-step:** a meet-in-the-middle with $m = \lceil\sqrt n\rceil$. Store $rP$ for all $r < m$, then compute $Q - q(mP)$ until a match. $O(\sqrt n)$ time **and** memory.
+- **Pollard's rho:** a pseudo-random walk $R \mapsto R + a_jP + b_jQ$ until a collision, which happens after $\approx\sqrt{\pi n / 2}$ steps (birthday paradox). From $c_iP + d_iQ = c_jP + d_jQ$ we get $\ell = (c_i - c_j)(d_j - d_i)^{-1} \bmod n$. It needs **negligible memory** and parallelizes perfectly (van Oorschot–Wiener).
+- **Special-purpose attacks** exist when $n = p$ (anomalous curves), when $n \mid p^k - 1$ for small $k$ (pairing/MOV-type attacks), or when $n$ has no large prime factor. These conditions are easy to check and avoid.
+
+<Formula title="ECC security level">
+
+$$ \text{security} \approx \log_2 \sqrt{n} = \tfrac12 \log_2 n \text{ bits} $$
+
+P-256 gives about 128 bits, P-384 about 192 bits, and Curve25519 ($n \approx 2^{253}$) about 128 bits. The ECDLP record is a 114-bit prime field (2000 CPU cores).
+
+</Formula>
+
+There is **no GNFS analogue for the ECDLP**. Only generic attacks are known, which is why elliptic curves give the same security with far fewer bits.
+
+### ECDH and ECIES
+
+**ECDH** is DH in the curve group: $X = xP$, $Y = yP$, $K = xY = yX = xyP$, $k = \mathrm{KDF}(K)$. It has the same MITM problem as DH and the same fix (authenticate $X, Y$ with signatures and certificates). Toy example on the $\mathbb{Z}_{23}$ curve above: $x = 3$, $y = 5$, $X = (11, 9)$, $Y = (7, 20)$, $K = 15P = (18, 14)$.
+
+**X25519** is ECDH on Curve25519 using only x-coordinates and the Montgomery ladder.
+
+**ECIES** is hybrid encryption built on ECDH. Alice picks an ephemeral $x$, sends $X = xP$, and derives $(k_1, k_2) = \mathrm{KDF}(xB)$. She encrypts with $k_1$ and MACs with $k_2$ (encrypt-then-MAC). ECIES is IND-CCA2 under suitable assumptions. Before decrypting, Bob performs **public key validation**: he checks that $X$ lies on the curve and is not $\infty$.
+
+### Curves used in practice
+
+Applications use **standardized curve sets** instead of generating curves on the fly. Generating a fresh curve requires counting its points with SEA, which is slow for ad-hoc curves. Common sets: **NIST P-256, P-384, P-521**, SEC 2, ANSI X9.62, **Brainpool**, NSA **Suite B**.
+
+| Curve | Field prime | Form | Group order | Security |
+|---|---|---|---|---|
+| P-256 (NIST/NSA) | $2^{256} - 2^{224} + 2^{192} + 2^{96} - 1$ | Weierstrass, $a = -3$ | prime $n \approx 2^{256}$ | 128 bits |
+| P-384 | $2^{384} - 2^{128} - 2^{96} + 2^{32} - 1$ | Weierstrass, $a = -3$ | prime $\approx 2^{384}$ | 192 bits |
+| Curve25519 / Edwards25519 (Bernstein 2006) | $2^{255} - 19$ | Montgomery / twisted Edwards | $8n$, $n \approx 2^{253}$ (cofactor 8) | 128 bits |
+| Edwards448 | $2^{448} - 2^{224} - 1$ | Edwards | $4n$, $n$ 446-bit | ≈ 223 bits |
+| secp256k1 (Bitcoin) | $2^{256} - 2^{32} - 977$ | $Y^2 = X^3 + 7$ | prime | 128 bits |
+
+The special shape of the NIST primes makes reduction mod $p$ possible with only additions and subtractions of machine words, with no long division.
+
+<Callout type="warning" title="Trust in the constants">
+
+**Concerns** about the NIST curves: how were the constants chosen, and could they hide a weakness? Bruce Schneier: *"I no longer trust the constants."* This followed the Snowden leaks, which included reports that the NSA paid RSA Security USD 10 million to push the backdoored **Dual_EC_DRBG** generator. **Transparent alternatives:** Curve25519/X25519 with *rigid* parameter generation (every constant is explained), and Ed25519 and X448, with simple formulas and constant-time ladders. See Bernstein and Lange on the dangers of NIST curves.
+
+</Callout>
+
+### Implementation pitfalls
+
+- **Leakage:** cache timing and branch timing in double-and-add, and incorrect results on rare or invalid points.
+- **Validation of received points:** check that the point is **on the curve**, check **subgroup membership** or clear the **cofactor** (Curve25519 has cofactor 8), and **reject low-order points and the identity**.
+- **Invalid-curve attack:** if Bob does not check that a received point lies on his curve, Eve sends a point on a different, weak curve, where small subgroups exist. Bob's answers ($bX$) then leak $b$ modulo small numbers, and the CRT combines these pieces into the full key.
+- **Mitigations:** constant-time ladders, uniform or complete formulas, and validation of **all** public inputs.
+
+<KeyPoints>
+
+- $Y^2 = X^3 + aX + b$ plus $\infty$. Hasse gives $\#E \approx p$. Chord-and-tangent addition makes the points a group.
+- Addition $\lambda = (y_2 - y_1)/(x_2 - x_1)$, doubling $\lambda = (3x_1^2 + a)/(2y_1)$, $x_3 = \lambda^2 - x_1 - x_2$, $y_3 = \lambda(x_1 - x_3) - y_1$.
+- $kP$ by double-and-add, or by the Montgomery ladder for constant time.
+- ECDLP: best attack is Pollard rho at $\sqrt n$. Security is $\frac12 \log_2 n$ bits, and there is no subexponential attack.
+- Curves: P-256/384/521, Brainpool, Curve25519/Ed25519, Ed448. Doubts about NIST constants (Dual_EC). Always validate points.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-11", "public-key-21", "public-key-18", "public-key-27"]} />
+
+## Key sizes and security levels
+
+<Definition term="Security level">
+
+A scheme has $k$-bit security if the best known attack needs about $2^k$ operations. Symmetric ciphers with a $k$-bit key ideally have $k$-bit security (brute force).
+
+</Definition>
+
+Key sizes for equivalent security (lecture table, after **NIST SP 800-57**):
+
+| Symmetric key (bits) | ECC: size of $n$ (bits) | RSA/DSA/DH modulus (bits) |
+|---|---|---|
+| 56 | 112 | 512 |
+| 80 | 160 | 1024 |
+| 112 | 224 | 2048 |
+| **128** | **256** | **3072** |
+| 192 | 384 | 7680 |
+| 256 | 512 | 15360 |
+
+Two patterns stand out. ECC needs about **2 × the symmetric security level** (because of $\sqrt n$ attacks). RSA grows **much faster than linearly** (because of subexponential GNFS): doubling the security from 128 to 256 bits takes the RSA modulus from 3072 to 15360 bits.
+
+<SecurityLevelLab />
+
+<Callout type="exam" title="Exam question: why do symmetric ciphers and RSA need such different key sizes? [4 pts]">
+
+**Answer:** For a good symmetric cipher the best attack is **brute force**, so a $k$-bit key costs about $2^k$ operations. RSA's security rests on **factoring** $N$, which has exploitable mathematical structure: the GNFS runs in **subexponential** time $L_N[1/3, 1.923]$, far below $2^{|N|}$. To push the attack cost to $2^{128}$ the modulus must be **3072 bits** (2048 bits gives about 112). ECC lies in between: only generic $O(\sqrt n)$ attacks are known, so 256 bits gives about 128-bit security.
+
+</Callout>
+
+<Compare title="Classical PKC (RSA, DH) vs elliptic curves" left="RSA / DH (e.g. 3072-bit)" right="ECC (e.g. 256-bit)" rows={[
+  ["Hard problem", "factoring / DLP in $\\mathbb{Z}_p^*$", "ECDLP"],
+  ["Best attack", "GNFS, subexponential", "generic only (Pollard rho, $\\sqrt n$), no GNFS analogue"],
+  ["Size for 128-bit", "3072 bits", "256 bits (224–256 ≈ RSA 2048–3072)"],
+  ["Public value", "DH: 256–384 B", "32–33 B"],
+  ["Private key", "DH: 32–48 B (exponent)", "32 B"],
+  ["Speed", "DH-2048 exponentiation 0.5–1.5 ms", "ECDH 0.05–0.6 ms; faster ops, handshakes, less bandwidth and power"],
+  ["Operation", "simple modular multiplication", "more complex group operation"],
+  ["Caveat", "RSA verify with small $e$ is very fast", "ECDSA verification can be slower than RSA verification"],
+]} />
+
+<Callout type="note" title="Practical minimums">
+
+NIST: RSA 1024 is not acceptable for new use, and **2048 bits is the minimum** for new deployments (about 112-bit security). Use 3072 bits for 128-bit security, or beyond 2030. ECC with 256-bit curves gives 128 bits.
+
+</Callout>
+
+<KeyPoints>
+
+- Equivalences to memorize: 80/160/1024, 112/224/2048, **128/256/3072**, 192/384/7680, 256/512/15360.
+- Symmetric: brute force $2^k$. RSA: GNFS is subexponential, so huge moduli are needed. ECC: $\sqrt n$, so 2× bits.
+- ECC gives smaller keys and signatures, faster handshakes, lower bandwidth and power.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-07", "public-key-34", "public-key-45"]} />
+
+## Hybrid encryption
+
+<Definition term="Hybrid encryption">
+
+Combine public-key and symmetric cryptography. A random **symmetric session key** is transported (RSA-OAEP / RSA-KEM) or agreed ((EC)DH) using public-key cryptography, and the bulk data is encrypted with a fast symmetric (authenticated) cipher under that key.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  K["random session key k"] --> PK["Enc with Bob public key"]
+  PK --> C1["c1 = wrapped key"]
+  M["message m"] --> SYM["AES-GCM with k"]
+  K --> SYM
+  SYM --> C2["c2 = AEAD ciphertext"]
+  C1 --> OUT["send c1, c2"]
+  C2 --> OUT
+```
+
+**Why hybrid?** This is a typical 5-point exam question.
+
+1. **Key distribution:** public-key crypto needs no pre-shared secret and scales to $n$ key pairs instead of $n(n-1)/2$ shared keys.
+2. **Performance:** public-key operations (big-number exponentiation) are orders of magnitude **slower** than AES. The lecture says PKC is "slow, hence does not replace symmetric encryption".
+3. **Message size and expansion:** RSA encrypts at most one modulus-sized block (about 2000–4000 bits), and ElGamal doubles the length. Symmetric modes handle arbitrary lengths with minimal expansion.
+4. **Security engineering:** fresh session keys limit how much data is exposed under one key. Ephemeral (EC)DH adds **forward secrecy**. AEAD adds integrity for the data.
+5. **Best of both:** the functionality of PKC (key establishment, signatures) combined with the efficiency of symmetric crypto. Examples: TLS, PGP, ECIES, and the Handbook's sign-then-hybrid-encrypt example.
+
+<Compare title="Key transport vs key agreement" left="Key transport (RSA-KEM/OAEP)" right="Key agreement ((EC)DH)" rows={[
+  ["Who creates the key", "sender picks it and encrypts it for the receiver", "both contribute ($g^{ab}$)"],
+  ["Forward secrecy", "no, if the long-term RSA key leaks later", "yes, with ephemeral keys"],
+  ["Authentication", "implicit: only the key owner can decrypt", "needs signatures/certificates to stop MITM"],
+]} />
+
+<KeyPoints>
+
+- Hybrid = PKC for the key, symmetric AEAD for the data.
+- Reasons: key distribution, speed, message-size limits, session keys and forward secrecy.
+- Key transport (RSA) vs key agreement (DH). Only ephemeral DH gives forward secrecy.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-35", "public-key-48"]} />
+
+## The quantum threat
+
+A large quantum computer running **Shor's algorithm** would solve factoring, the DLP and the ECDLP in polynomial time. That would break RSA, DH, DSA, ECDH, ECDSA and EdDSA completely, whatever the key size. Symmetric ciphers and hashes are only weakened (Grover's algorithm gives a square-root speed-up for key search), so doubling key lengths is enough there. Hence **post-quantum cryptography** (lecture: FIPS 203–206):
+
+- **KEM / encryption only:** **Kyber (ML-KEM**, FIPS 203), plus McEliece, HQC and BIKE (code-based).
+- **Signatures only:** **Dilithium (ML-DSA**, FIPS 204), **SPHINCS+ (SLH-DSA**, FIPS 205, hash-based), **Falcon (FN-DSA)**.
+
+The lecture also mentions a 2026 **distinguisher for McEliece**: improved attacks that are still impractical, but whose ideas might perhaps be adapted to LWE-based (lattice) schemes such as Kyber and Dilithium. Because of this kind of uncertainty, deployments often combine a classical and a post-quantum algorithm, for example X25519 + ML-KEM in TLS.
+
+<KeyPoints>
+
+- Shor breaks every classical public-key scheme (factoring and all DL variants). Grover only halves symmetric security.
+- PQC: ML-KEM (KEM), ML-DSA / SLH-DSA / FN-DSA (signatures). Classical and PQ algorithms are often combined.
+
+</KeyPoints>
+
+<Quiz ids={["public-key-20", "public-key-19"]} />
+
+## Exam cheat sheet
+
+**Concepts**
+- Key pair: public (shared), private (secret). Encrypt with the receiver's **public** key. Sign with your **private** key. DH mixes own private with the other's public.
+- Uses: encryption (secrecy), signatures (integrity, origin, **non-repudiation**), key agreement (session keys, **forward secrecy**).
+- PKC solves: key management ($n$ pairs vs $n(n-1)/2$ keys), public verifiability, deniability.
+- Trapdoor one-way function: easy forward, hard back, easy back with the trapdoor. Hardness is **assumed** (not NP-complete).
+- RSAP ≤ factoring (converse unknown). Computing $d$ or $\varphi(N)$ ≡ factoring.
+
+**RSA**
+- $N = pq$, $\varphi = (p-1)(q-1)$, $\gcd(e, \varphi) = 1$, $d = e^{-1} \bmod \varphi$ (slide's $\gcd(e,N)$ is a typo).
+- $c = m^e$, $m = c^d$, $s = \mu(m)^d$, verify $s^e = \mu(m)$ (mod $N$). Correctness: $ed = 1 + k\varphi$ plus Fermat and the CRT.
+- CRT: $m_p = c^{d \bmod (p-1)} \bmod p$, $m_q = c^{d \bmod (q-1)} \bmod q$, $m = m_q + q\,[q^{-1}(m_p - m_q) \bmod p]$. About **4× faster**.
+- $e = 65537 = 2^{16}+1$ (16 squarings + 1 multiplication). $e = 3$ risks Håstad and the 2006 forgery. Keep $d > N^{1/4}$ (Wiener).
+- Toy: $p=5, q=11, e=3$ gives $N=55$, $\varphi=40$, $d=27$, $7 \mapsto 13$. $p=61, q=53, e=17$ gives $d=2753$, $65 \mapsto 2790$.
+
+**RSA attacks**
+- Factoring: GNFS $L_N[1/3, 1.923]$. Records 768 (2009), 795 (2019/20), 829 (2020), 896 (2026). RSA-1024 not allowed for new use, 2048 is the minimum.
+- Wiener/Boneh–Durfee (small $d$). Coppersmith (partial info, ROCA). Håstad (small $e$, no padding, CRT then cube root). Common modulus ($c_1^a c_2^b$, $ae_1 + be_2 = 1$). Shared primes ($\gcd$).
+- Textbook RSA: deterministic, malleable ($c_1c_2 \to m_1m_2$), CCA by blinding ($c^*x^e \to m^*x$).
+- PKCS#1 v1.5 encryption `00 02 PS(≥8 non-zero) 00 M`, Bleichenbacher 1998 padding oracle (adaptive CCA). OAEP is IND-CCA2 and must reject uniformly (Manger 2001). RSA-KEM: $c = r^e$, $k = \mathrm{KDF}(r)$.
+- Signatures: hash then pad. v1.5 `00 01 FF..FF 00 ID H`. PSS = salt + MGF. X9.31 `6b bb..ba H 3x cc`. Bleichenbacher 2006 ($e=3$, lax parser).
+- Side channels: square-and-multiply branch leaks $d$. Use always-multiply, fixed window, Montgomery ladder, constant time. Fault on RSA-CRT plus a gcd gives a factor.
+- Key patterns (Million-Key Question) fingerprint the library. ROCA (Infineon, 2017) is the big leak.
+- Primes: about $k \ln 2$ trials. Miller–Rabin error $\le 4^{-t}$. Carmichael numbers fool Fermat. Baillie–PSW, AKS $O(\log^6 n)$. Safe prime $p = 2q+1$, strong prime ($p \pm 1$ has a large factor).
+
+**DL world**
+- DH: $A = g^a$, $B = g^b$, $K = g^{ab}$. Toy $p=23, g=5, a=6, b=15$ gives $A=8$, $B=19$, $K=2$. MITM, fixed by signing the values. Ephemeral gives forward secrecy.
+- ElGamal: $(g^k, m y^k)$, decrypt $c_2 / c_1^x$. Randomized, 2× expansion, malleable.
+- DSA: $r = (g^k \bmod p) \bmod q$, $s = k^{-1}(H + xr) \bmod q$. Verify with $w = s^{-1}$: $(g^{Hw}y^{rw} \bmod p) \bmod q = r$. 320-bit signature. FIPS 186 (slides 1991 / Handbook 1994). FIPS 186-5 (2023) disallows new DSA signatures.
+- ECDSA: $r = x(kP) \bmod n$, $s = k^{-1}(m + ar)$. Verify $V = ms^{-1}P + rs^{-1}A$.
+- **Nonce reuse:** $k = (m_1 - m_2)/(s_1 - s_2)$, $a = (ks_1 - m_1)/r \pmod n$. Leaked $k$: $a = r^{-1}(ks - m)$. Biased $k$ leads to lattice attacks (Minerva). Fix: RFC 6979 or EdDSA.
+- EdDSA: Schnorr $s = r + H(R,A,M)a$, deterministic $r$, complete formulas, no collision-resistance requirement.
+
+**Elliptic curves**
+- $Y^2 = X^3 + aX + b$, $4a^3 + 27b^2 \ne 0$, plus $\infty$. Hasse: $|\#E - (p+1)| \le 2\sqrt p$.
+- Addition $\lambda = \frac{y_2 - y_1}{x_2 - x_1}$, doubling $\lambda = \frac{3x_1^2 + a}{2y_1}$, $x_3 = \lambda^2 - x_1 - x_2$, $y_3 = \lambda(x_1 - x_3) - y_1$. $-P = (x, -y)$.
+- ECDLP: BSGS $O(\sqrt n)$ time and memory, Pollard rho $\sqrt{\pi n/2}$ with negligible memory. Security $\frac12\log_2 n$. Avoid $n = p$, small embedding degree, and $n$ without a large prime factor.
+- Curves: P-256/384/521, Brainpool, Curve25519 ($2^{255}-19$, cofactor 8), Ed448. Concerns about NIST constants (Dual_EC, USD 10M). Validate points (on curve, subgroup, not low order). Invalid-curve attacks.
+- ECDH 32 B public value vs DH 256–384 B. ECDH 0.05–0.6 ms vs DH 0.5–1.5 ms.
+
+**Sizes (NIST SP 800-57)**: sym/ECC/RSA = 80/160/1024, 112/224/2048, **128/256/3072**, 192/384/7680, 256/512/15360.
+
+**Signatures**: requirements are dependence on the message, information unique to the signer, easy to produce and verify, infeasible to forge, storable. EUF-CMA. Appendix (DSA, Schnorr) vs recovery (RSA, Rabin, Nyberg–Rueppel). **Sign then encrypt.** Public keys are distributed by announcement, directory, authority or certificates.
+
+**Hybrid**: PKC wraps or agrees the session key, AEAD encrypts the data. Reasons: key distribution, speed, size limits, session keys and forward secrecy.
+
+**Security notions**: encryption IND-CCA2 (decryption oracle, choose $m_0, m_1$, guess $b$). Signatures EUF-CMA.
+
+**Quantum**: Shor breaks RSA, DH and ECC. PQC: ML-KEM, ML-DSA, SLH-DSA, FN-DSA (FIPS 203–206).

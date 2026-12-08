@@ -1,0 +1,894 @@
+A **smartcard** is a tiny, cheap, single-chip computer built for one purpose: to keep secrets and use them safely even when the attacker holds the device in their hands. Your payment card, SIM, electronic passport, eID card, FIDO2 token, the TPM on your motherboard and the chip in a hardware crypto wallet are all variations of the same idea, a **secure element (SE)**. This chapter explains *why* we need such devices (and what "trusted" means), what is inside them, how a computer talks to them (APDUs, ISO 7816), how you program them (JavaCard, GlobalPlatform), how real applications use them (EMV, SIM, ePassport, multiparty signatures), and how they fail in practice (side channels, faults, buggy certified libraries).
+
+<Callout type="note" title="Scope of this chapter">
+
+The lecture slides (Švenda, L12) focus on *trust*, *usage modes*, *hardware*, *performance*, *JavaCard development* and *real-world examples* (FIDO2, wallets, threshold signatures). Sections marked **"beyond the slides"** add standard background (APDU format, GlobalPlatform secure channel, EMV, GSM, ePassport, typical attacks) that you need to understand the slides' examples. Everything there is standard, well-documented material, but the slides themselves are the primary exam source.
+
+</Callout>
+
+## Untrusted, trusted, trustworthy
+
+The lecture opens with a vocabulary question that matters for the whole course: the words *trusted* and *trustworthy* are **not** synonyms.
+
+<Definition term="Untrusted system">
+
+A system that is explicitly **unable to fulfil** a given security policy. We expect no security guarantees from it, so an **additional layer of protection** must be added on top: encrypt data before storing it on an untrusted disk/cloud, sign e-mail before sending it over an untrusted network, use end-to-end encryption in instant messaging. Being untrusted is not a bad property in itself: the system *cannot fail us*, because we never relied on it.
+
+</Definition>
+
+<Definition term="Trusted system">
+
+"A system that is relied upon to a specified extent to enforce a specified security policy. As such, a trusted system is one **whose failure may break** a specified security policy." (TCSEC, the *Orange Book*). Informally: a component that harms our security if it misbehaves. The user *must* trust it to use the system at all (e.g. you and your bank). In the Bell–LaPadula model, *trusted subjects* are those exempted from the mandatory security policy.
+
+</Definition>
+
+<Definition term="Trustworthy system">
+
+"A computer system where software, hardware, and procedures are secure, available and functional and adhere to security practices" (Black's Law Dictionary). The user has **good reasons** to trust it, e.g. it was heavily tested and scrutinised. Trustworthiness is **subjective**; a limited interface and hardware protections increase it (e.g. an append-only log server).
+
+</Definition>
+
+The plain-language notion of "trusted" is fuzzy: it can mean (1) a system someone trusts, (2) a system you **cannot verify** and therefore *must* trust not to betray you — if a trusted component fails, security claims can be violated, or (3) a system built according to rigorous criteria so that you are *willing* to trust it. D. Gollmann's paper *"Why Trust is Bad for Security"* (2006) argues that we need a more precise specification of trust. The key lesson: **trusted does not automatically mean trustworthy.** Trust is a *dependency*; trustworthiness is a *justified* belief that the dependency is safe.
+
+<Compare title="Trusted vs. trustworthy" left="Trusted" right="Trustworthy" rows={[
+  ["Meaning", "We **rely on** it – its failure breaks our security policy", "We have **good reasons** to rely on it"],
+  ["Nature", "A fact about the system architecture (a dependency)", "A (subjective) judgement backed by evidence"],
+  ["Source", "TCSEC / Orange Book definition", "Black's Law Dictionary definition"],
+  ["Increased by", "Nothing – more trusted components = more risk", "Testing, scrutiny, certification, small interface, open design"],
+  ["Payment card example", "The issuing bank *relies* on the card to protect its key and enforce the PIN policy", "Card is trustworthy only if it really resists attacks (certified, tested, no known flaws)"],
+]} />
+
+<Callout type="exam" title="Typical question: is a payment card trusted? trustworthy?">
+
+Answer from the **viewpoint of a party**. For the issuing bank the card is *trusted*: if the card leaks its key or skips the PIN check, the bank's security policy breaks. It is *trustworthy* to the extent there is evidence (CC/EMVCo certification, testing, no known attacks) — but "designed for security and certified ≠ secure". The **terminal and the network** are treated as *untrusted* channels, so the protocol protects data cryptographically end-to-end between card and bank.
+
+</Callout>
+
+<Callout type="warning" title="Slide: never blindly trust LLMs">
+
+The lecture shows an LLM answer classifying a fixed-ID RFID tag as "**Trusted:** tag contents only if locked and integrity-protected" and "**Trustworthy:** very little". This mixes the two notions: whether a component is *trusted* depends on whether the system **relies** on it, not on whether it is well protected. A door system that opens on a tag ID **does** trust the tag (cloning the tag breaks the policy) — it is trusted but **not trustworthy**. Always check LLM output against definitions.
+
+</Callout>
+
+<KeyPoints>
+
+- **Untrusted**: cannot enforce the policy → add protection on top (encrypt, sign, E2E). It cannot fail us.
+- **Trusted** (Orange Book): relied upon; its failure *may break* the security policy.
+- **Trustworthy**: there are good reasons to trust it (tested, scrutinised); subjective.
+- Trusted ≠ trustworthy. Every trusted component is a risk; minimise them and make them trustworthy.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-01", "smartcards-02", "smartcards-16"]} />
+
+## What secure elements solve
+
+<Definition term="Secure element (trusted element)">
+
+Broadly, anything a user is willing to trust to provide security. The lecture uses a narrower definition: a **trusted element** is an element (hardware, software or both) in a system **intended to increase the security level** with respect to the situation **without** that element.
+
+</Definition>
+
+Examples of "adding a trusted element" that increases security:
+
+1. paper cheque → payment card with magnetic stripe → card with a chip (smartcard),
+2. user authenticating with a password → one-time-password (OTP) generator,
+3. feature phone → phone with a secure enclave for keys,
+4. (bank → bank with a metal safe).
+
+**Problems secure elements address:**
+
+- **Secure storage** of keys and sensitive data.
+- **Protected secrets even under physical attack** — *tamper resistance*.
+- **Secure cryptographic computation** (signatures, authentication) — the key is used *inside*.
+- **Hardware root of trust** (initial check of the boot sequence).
+- **Unspoofable logging.**
+- **Enforcement of a specific policy** (PIN before signing, four-eyes policy…).
+- **Portability**: easy to carry, easy to embed into another device, low power consumption.
+
+The slide asks: *which of these cannot be solved with a laptop or a phone?* The answer is mainly the ones that must hold **when the attacker has physical access or controls the host OS**: tamper-resistant storage, policy enforcement that the host cannot bypass, and a small root of trust. A general-purpose computer has a huge attack surface (see TCB below) and no physical protection of RAM/disk.
+
+<Definition term="Trusted computing base (TCB)">
+
+The set of **all hardware, firmware and software components that are critical to a system's security**. A vulnerability inside the TCB may breach the security properties of the entire system (e.g. server hardware + virtualisation software for a VM). The TCB boundary depends on the concrete usage scenario. Its **size and attack surface** are crucial: bigger TCB → more room for bugs. Hence the **KISS principle** ("Keep It Simple, Stupid").
+
+</Definition>
+
+A smartcard's main structural advantage is precisely a **small TCB with a limited interface**: it only answers well-defined commands, it has no general OS shell, network stack, browser, drivers, …
+
+### Basic categories of secure hardware
+
+The course distinguishes **multi-chip devices** (HSMs such as IBM 4758, PCI cards — covered in the HSM lecture) from **single-chip devices**, which are the topic here: smartcards, USB tokens (e.g. SafeNet iKey), Dallas iButton, TPM chips, RFID tags (VeriChip implants, NXP MIFARE), and national applications (ID cards, student cards, passports).
+
+<KeyPoints>
+
+- A trusted/secure element is added to **increase** the security level compared to the system without it.
+- Functions: secure storage, tamper resistance, secure computation, root of trust, unspoofable logging, policy enforcement (PIN before sign), portability.
+- **TCB** = everything critical for security; keep it small (KISS). Smartcards win by having a tiny TCB and a narrow interface.
+
+</KeyPoints>
+
+## Types and forms of smartcards
+
+### Six basic types
+
+| # | Type | Capability | Rough cost (slides) |
+|---|---|---|---|
+| 1 | Contactless "barcode" | Fixed identification string (RFID) | under 5 cents |
+| 2 | Simple memory card (magnetic stripe, RFID) | Small writable memory (under 1 KB) | ~10 cents |
+| 3 | Memory card with PIN protection | Memory (under 5 KB) + simple protection logic | under 1 USD |
+| 4 | **Cryptographic smartcard** | Real cryptographic algorithms; e.g. MIFARE Classic, MIFARE DESFire | ~1 USD / ~3 USD |
+| 5 | **User-programmable cryptographic smartcard** | You upload your own applets: JavaCard, .NET card, MULTOS | 2–30 USD |
+| 6 | Secure environment inside complex CPUs | ARM TrustZone, Intel SGX (enclaves; course PV204) | part of CPU |
+
+The lecture focuses on **types 4 and 5**. Chip manufacturers named: NXP, Infineon, Gemalto, G&D (Giesecke+Devrient), Oberthur, STM, Atmel, Samsung.
+
+### Form factors
+
+- Defined by the **ISO 7816** standard family (ID-1 bank-card size, SIM sizes…), but also USB dongles, Java rings, implants, **eSIM / iSIM** (embedded / integrated SIM). The bare chip is tiny (the slide shows roughly 3 mm × 2.5 mm).
+- **Interfaces:**
+  - *contact* physical interface,
+  - *contactless* interface (an NFC phone can communicate with it!),
+  - **hybrid card** – two *separate* chips/logics on one card (one contact, one contactless),
+  - **dual-interface card** – the **same chip** is accessible via contact **and** contactless.
+- **Card emulation** (contactless, in phones):
+  1. *card emulation mode* — a physical secure element inside the phone answers the reader,
+  2. *host-based card emulation (HCE)* — no physical SE; the phone's application processor emulates the card (e.g. Google Wallet; the slide lists Apple/Google/Samsung Pay under this mode, but Apple Pay actually keeps its card tokens in an embedded SE). Phone wallets still use the VISA/Mastercard infrastructure.
+
+<Compare title="Hybrid vs. dual-interface card" left="Hybrid card" right="Dual-interface card" rows={[
+  ["Chips", "Two separate logics/chips on one plastic body", "One chip"],
+  ["Interfaces", "Contact chip and contactless chip are independent", "Same chip reachable both by contact and contactless"],
+  ["Shared data/keys", "No (separate)", "Yes (same applications and keys)"],
+]} />
+
+<Compare title="Card emulation in phones" left="Card emulation mode (with SE)" right="Host-based card emulation (HCE)" rows={[
+  ["Where keys live", "In a physical secure element in the phone", "In the phone's normal OS/app (possibly tokenised, short-lived)"],
+  ["TCB", "Small: SE only", "Large: the whole phone OS"],
+  ["Example", "Embedded SE / SIM-based payments", "Software wallets on Android/iOS"],
+]} />
+
+### Market
+
+According to EUROSMART, shipments of secure elements were **between 9 and 10 billion units per year in 2020–2023**, **mostly flat since 2022 at ~10 billion**; about **3 billion are contactless**. The largest segments are **telecom** (SIM, ~4.5–4.7 billion) and **financial services** (payment, ~3.2–3.35 billion), followed by government/healthcare, device manufacturers, transport and pay-TV.
+
+<KeyPoints>
+
+- Six types: fixed-ID RFID → memory → PIN-protected memory → **crypto card** → **programmable crypto card** (JavaCard, .NET, MULTOS) → CPU enclaves (TrustZone, SGX).
+- Hybrid = two separate chips; dual-interface = one chip, two interfaces.
+- Phone payments: SE-based card emulation vs. host-based card emulation (no SE).
+- ~10 billion SEs per year, dominated by telco and payment; ~3 billion contactless.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-03", "smartcards-04", "smartcards-17"]} />
+
+## Hardware and physical interfaces
+
+### What is inside a cryptographic smartcard
+
+A smartcard is "quite a powerful device" for its size:
+
+- **CPU**: 8–32-bit processor at **5–50 MHz**,
+- **persistent memory** (EEPROM, nowadays often flash): **32–200+ kB** — keys, applets, persistent objects,
+- **volatile fast RAM** (SRAM): **usually much less than 10 kB**,
+- **ROM**: the card operating system and libraries (masked at manufacturing),
+- **TRNG**: a true random number generator (physical noise source),
+- **cryptographic coprocessor**: 3DES, AES, RSA-2048, ECC…
+
+```mermaid
+flowchart LR
+  IO["I/O (ISO 7816 / 14443)"] --> CPU["CPU 8-32 bit, 5-50 MHz"]
+  CPU --- ROM["ROM: card OS, libs"]
+  CPU --- EEPROM["EEPROM: keys, applets, data"]
+  CPU --- RAM["SRAM: under 10 kB"]
+  CPU --- CRY["Crypto coprocessor"]
+  CPU --- RNG["TRNG"]
+```
+
+As much as possible of the design is kept **proprietary**: hardware layout, firmware code, the JavaCard runtime (JCRE), proprietary packages, vendor APIs — partly for IP reasons, partly because of certification requirements (e.g. the **JIL** attack-potential rating rewards obscurity of details). The *JavaCard API* is the open part. Recent exceptions with open designs: **lowRISC's OpenTitan** and **Tropic Square's TROPIC01** (open-architecture secure element; the slide labels it "TASSIC").
+
+### Contact interface (ISO 7816-2)
+
+A contact card has 8 contact pads C1–C8. The essential lines are: **I/O data line**, **supply voltage (VCC)** and **ground (GND)**, **clock (CLK)** and **reset (RST)**. Standard assignment: C1 = VCC, C2 = RST, C3 = CLK, C5 = GND, C6 = VPP (historic programming voltage), C7 = I/O; C4/C8 are reserved/unused on most cards. Note the card has **no own clock and no own power** — the reader provides both, which is exactly what fault-injection attackers exploit (clock and voltage glitches).
+
+### Contactless interface (ISO/IEC 14443)
+
+- **ISO/IEC 14443 type A/B**, radio at **13.56 MHz (NFC)**, short range (centimetres).
+- The chip is **powered by the current induced in its antenna** by the reader's field.
+- **Reader → chip** communication is relatively easy (reader modulates its strong field).
+- **Chip → reader**: the chip switches dedicated circuits (load modulation) → more power is consumed → the **fluctuation is detected by the reader**.
+- **Multiple cards per reader** are possible (anti-collision).
+- An **additional battery** is possible: higher cost and need to charge, but **longer distance and faster communication** (e.g. Bluetooth LE tokens).
+
+<Compare title="Contact vs. contactless smartcards" left="Contact (ISO 7816)" right="Contactless (ISO/IEC 14443)" rows={[
+  ["Power", "VCC/GND pads from reader", "Induced in antenna by reader's 13.56 MHz field"],
+  ["Clock", "External CLK pin from reader", "Derived from the carrier"],
+  ["Data", "Single I/O line (half-duplex)", "Field modulation (reader→card), load modulation (card→reader)"],
+  ["Cards per reader", "One", "Multiple possible (anti-collision)"],
+  ["Extra risks", "Clock/voltage glitching via pins", "Eavesdropping at distance, **relay attacks**, skimming without user's knowledge"],
+]} />
+
+<KeyPoints>
+
+- Inside: CPU (8–32 bit, 5–50 MHz), EEPROM 32–200+ kB, RAM well under 10 kB, ROM (OS), **TRNG**, **crypto coprocessor**.
+- Contact (ISO 7816-2): I/O, VCC, GND, CLK, RST — power and clock come from the reader.
+- Contactless (ISO/IEC 14443 A/B, 13.56 MHz NFC): powered by induction, load modulation for the answer, multiple cards per reader.
+- Designs are mostly proprietary; OpenTitan and TROPIC01 are open exceptions.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-05", "smartcards-18", "smartcards-19"]} />
+
+## Physical protection and certification
+
+A smartcard is intended for an **environment where the attacker has physical access**. Its protections:
+
+- **Tamper protection**, three levels:
+  - **tamper-evidence** — physical manipulation is *visible* afterwards,
+  - **tamper-resistance** — the device *withstands* physical attack,
+  - **tamper-response** — the device *reacts*, e.g. **erases keys**.
+- **Protection against side-channel attacks**: timing, power consumption, electromagnetic (EM) emanation.
+- **Periodic tests of TRNG functionality** (a broken TRNG would silently produce weak keys).
+- **Approved cryptographic algorithms and key management.**
+- **Limited interface, smaller TCB** than usual.
+
+<Compare title="Tamper evidence vs. resistance vs. response" left="Tamper-evidence / -resistance" right="Tamper-response" rows={[
+  ["Goal", "Evidence: *detect afterwards* that someone tampered. Resistance: *make the attack hard*", "*Actively react* during the attack"],
+  ["Mechanism", "Seals, coatings (evidence); hard packaging, shields, sensors (resistance)", "Sensors trigger zeroisation of keys, card lock"],
+  ["Protects secrets?", "Evidence alone: no (only detects). Resistance: raises attack cost", "Yes – secrets are gone before extraction"],
+]} />
+
+### Certifications
+
+<Definition term="FIPS 140-2 / 140-3">
+
+US NIST standard for **cryptographic modules** with four security levels (1 = lowest … **4 = highest**). Level 4 requires the strongest physical protection: tamper detection **and response** (zeroisation) for an environment where the attacker has physical access. The lecture cites **FIPS 140-2 Level 4** as the target for smartcards. (FIPS 140-3 is the successor of 140-2.)
+
+</Definition>
+
+<Definition term="Common Criteria (CC)">
+
+International standard (ISO/IEC 15408) for evaluating IT security products. A vendor writes a **Security Target** (often conforming to a **Protection Profile**, e.g. for smartcard ICs); an accredited lab evaluates it at an **Evaluation Assurance Level EAL1–EAL7**. Smartcards are typically certified at **EAL4+ to EAL6+** (slides: "EAL4–6+", "EAL5+/6+"); the **"+"** means *augmented* — extra assurance components were added (for smartcards typically vulnerability analysis against attackers with *high attack potential*, AVA_VAN.5).
+
+</Definition>
+
+<Callout type="danger" title="Designed for security and certified ≠ secure">
+
+Certification says a product passed a defined evaluation against a defined threat model at a given time. It does **not** guarantee absence of flaws. The ROCA vulnerability (Infineon RSA key generation, 2017) and Minerva (ECDSA timing leak, 2019) both affected **certified** smartcard products — see the attacks section. Also, published CC/FIPS certificates omit many details.
+
+</Callout>
+
+<Callout type="exam" title="Exam: EAL ≠ strength of security">
+
+EAL measures the **depth/rigour of evaluation** (assurance), not "how strong" the product is. Two products at EAL5+ can have very different Security Targets. The *Protection Profile / Security Target* defines **what** is protected against **which** attacker.
+
+</Callout>
+
+<KeyPoints>
+
+- Environment: attacker **has physical access** → tamper evidence / resistance / **response (erase keys)**.
+- Plus side-channel protection, periodic TRNG health tests, approved algorithms, small TCB.
+- Certifications: **FIPS 140-2 Level 4**, **Common Criteria EAL4+–EAL6+** (augmented).
+- Certified ≠ secure.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-06", "smartcards-20"]} />
+
+## Basic modes of usage
+
+The most important conceptual part of the lecture: **how** the SE is used determines **what** an attacker must compromise. Ask for each mode: *where is the secret stored, where is it used, and does it ever leave the SE?*
+
+### 1. Carrier of fixed information
+
+A fixed ID is transmitted, **no secure channel**, no cryptography. Very cheap (nothing "smart" needed: RFID tag, simple key fob).
+**Attack:** the attacker **eavesdrops and clones** the chip (cheap handheld RFID copiers exist). Also replay.
+
+### 2. Secure carrier (key storage only)
+
+Keys are stored on the card, **loaded into the PC before** encryption/signing/authentication, and erased afterwards. Advantage: **high speed** (≫ MB/s, the PC's CPU does the crypto).
+**Attack:** anyone with access to the PC *during the operation* obtains the key — **the key is protected during transport but not during usage**. The SE can be embedded in another device: e.g. a hardware wallet whose seed is loaded from the SE before use, or a card holding keys that is plugged into a larger HSM.
+
+### 3. Encryption/signing device
+
+The PC only sends data to be encrypted/signed; the **key never leaves the SE** — it was personalised in a secure environment (or generated on-card) and is protected during transport **and** usage.
+**Attack:** the attacker must attack the SE itself — **or wait until the card is inserted and the PIN entered** and then use the card as an oracle (malware on the PC asks the card to sign the attacker's data).
+**Performance:** low speed (~kB/s) for smartcards because of slow communication and limited card performance; high speed for dedicated accelerators.
+
+### 4. Verification device
+
+A device with lower overall security embeds an SE for sensitive tasks and calls it via a dedicated API (e.g. the SE in a mobile phone). Sensitive data (keys, **fingerprint template**, password) **never leave the SE**, limiting exposure.
+**Attack:** extract secrets from the SE, **or redirect the calling application to itself** (impersonate the SE / fake the "match OK" answer). How is the fingerprint transmitted to the SE, and how is the result returned? This **requires a secure (authenticated) channel between components** — which is also why replacing parts (fingerprint sensor, display) with non-genuine ones may break functionality: they are cryptographically paired.
+
+### 5. Root of trust (TPM)
+
+The SE provides a **robust store with integrity** for measurements; enables **secure/measured boot** (each stage is measured/verified before control is passed to it) and **remote attestation** (the computer can prove its state to a remote entity). Implementations: discrete **dTPM** chip → firmware **fTPM** → integrated **iTPM** (e.g. Microsoft Pluton in the CPU die). Details in the HSM/TPM chapter.
+
+### 6. Computational device
+
+The PC only sends inputs for an **application running on the SE**. **Application code and keys never leave the SE**: the card can perform complex programmable actions, **new code can be uploaded remotely**, and the card can **open secure channels to another entity** (secure server, trusted time service) — the PC then acts as a **transparent relay only, without access to the data**.
+**Attack:** attack the SE, or the **initial input** — or the **developer / supply chain**.
+
+### 7. Cryptographic accelerator
+
+A **high-speed, networked** device (HSM): TLS accelerator, PIN-verification service for banks. **Keys never leave** the device, it is **expensive (10k+ USD)**, and allows custom firmware "modules" (custom code, fast execution). The slide's datasheet (Thales nShield Connect) shows thousands of RSA-2048 signatures per second for the top models.
+
+<Compare title="Secure carrier vs. signing device" left="SE as secure carrier" right="SE as encryption/signing device" rows={[
+  ["Where the key is used", "Loaded into the PC, used there", "Inside the SE only"],
+  ["Key exposure", "Protected in transport, **exposed during use**", "Never leaves the SE"],
+  ["Speed", "High (≫ MB/s, PC CPU)", "Low (~kB/s, card + communication)"],
+  ["Attacker with malware on PC", "Steals the key – permanent compromise", "Can only misuse the card while inserted & PIN entered (oracle)"],
+]} />
+
+```mermaid
+sequenceDiagram
+  participant PC as Host PC (untrusted)
+  participant SE as Smartcard (key K inside)
+  PC->>SE: VERIFY PIN
+  SE-->>PC: 90 00 (PIN ok)
+  PC->>SE: SIGN hash(document)
+  Note over SE: signature computed inside, K never exported
+  SE-->>PC: signature + 90 00
+```
+
+### For whom is the SE trusted? Who is the attacker?
+
+The same device protects *different* parties against *different* attackers — often **against its own holder**:
+
+| Secure element | Trusted by / protects interests of | Typical attacker |
+|---|---|---|
+| Payment smartcard | **issuing bank** | card holder, thief, skimmer |
+| SIM card | **phone carrier** | user cloning SIM / fraud |
+| TPM | **user** (storage of BitLocker keys); **remote entity** during attestation | thief of laptop; compromised OS |
+| Trusted Execution Environment in mobile/set-top box | **content issuer** — confidentiality and integrity of code handling stream decryption keys | the device owner (piracy) |
+| HSM for TLS keys | **web admin** — protects server's private key | server compromise |
+| Energy meter | **utility company** — real consumption | the household |
+| Tachograph | **compliance control** (limit driving time) | the driver / haulier |
+| AWS KMS, Azure Key Vault | **user** — protect keys against the cloud operator (to some extent) | cloud insider |
+
+### Changing application domains
+
+Smartcards became popular because they are **cheap yet hard to attack despite physical access**: sensitive data can be carried in a pocket, and they protect **against the end user** (SIM, satellite decoders). Smartphones now take over many use cases (Apple Pay / Google Pay without a physical card — still using VISA/Mastercard infrastructure). But smartphones are **too complex (→ bugs)**; keys there are more exposed than in a much simpler smartcard — which is why phones contain **secure enclaves, SIM/eSIM/iSIM**. **New use cases** emerged: **TPM** ("a smartcard on the motherboard"), **FIDO2 U2F/WebAuthn tokens** (better authentication tokens, mostly solve URL **phishing**), and **cryptocurrency hardware wallets** ("smartcard with a trusted display").
+
+<KeyPoints>
+
+- Modes: fixed ID (clone!) → secure carrier (key exposed in use) → signing device (key never leaves; card used as oracle after PIN) → verification device (needs secure channel to sensor) → root of trust (TPM) → computational device (code + keys inside, PC only relays) → accelerator/HSM.
+- Always ask: where is the key **used**, who **trusts** the SE, who is the **attacker** (often the holder).
+- Smartphones replace cards in some domains but have a much larger TCB → they embed SEs themselves.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-07", "smartcards-08", "smartcards-21", "smartcards-22"]} />
+
+## Algorithms and performance
+
+### Why coprocessors?
+
+Performance depends on clock speed, instruction set, caches, available RAM, parallelism, implementation and communication speed. A smartcard differs a lot from a normal CPU: **low clock (under 50 MHz), almost no parallelism, simple architecture, tiny RAM** (data must be offloaded to slow EEPROM). How can it run RSA, ECDSA or post-quantum crypto fast enough? **Answer: dedicated coprocessors** for the particular operation — they are **faster and also better protected against side channels**.
+
+### Common algorithms
+
+Hardware-supported (coprocessor) algorithms: **TRNG**, **3DES**, **AES-128/256** (plus national algorithms), **MD5, SHA-1, SHA-2 256/512**, **RSA** (up to 2048 bits common, 4096 possible), **ECC** (up to 256 bits common, 521 possible), **Diffie–Hellman / ECDH key agreement and ECDSA**.
+
+Custom code running in the secure environment (e.g. HMAC, OTP codes, re-encryption) is possible but **may be significantly slower** — e.g. a **software-only AES is about 50× slower** than the coprocessor.
+
+### Typical timing
+
+| Operation | Typical time |
+|---|---|
+| RNG, symmetric crypto, hash | **milliseconds** |
+| Transferring data in/out | **tens of milliseconds** |
+| Asymmetric crypto (sign/decrypt) | **hundreds of milliseconds** |
+| **RSA key-pair generation** | **seconds** |
+
+One logical operation consists of several steps (transmit data, prepare key, prepare engine, encrypt), each adding overhead. **Usability rule of thumb: an operation should finish within 1–1.5 s.** How do we know the numbers? Read specs or certification reports — or **probe directly**. Limited memory and resources may cause a **non-linear dependency of time on data length** (e.g. a jump once data no longer fit into a RAM buffer).
+
+<Callout type="example" title="Worked example: card throughput">
+
+JCAlgTest data on the slide: AES-128 encryption of 256 B takes about 10–26 ms depending on the card. At 26 ms per 256 B the throughput is $256 / 0.026 \approx 9{,}800$ B/s ≈ **10 kB/s** — consistent with "~kB/s for smartcards" and far below a PC (≫ MB/s).
+
+</Callout>
+
+### JCAlgTest
+
+**JCAlgTest** (CRoCS, maintained since **2007**, about **50% contributions from the community**; paper at SECRYPT 2022) is a tool and public database that systematically probes JavaCards:
+
+- **ATR and CPLC collection** — identification metadata (IC fabricator, IC type, OS ID, fabrication date…).
+- **Supported algorithms** — all constants from JavaCard API **v2.0 (2000) up to v3.1 (2019)**; **more than 360** algorithms, key lengths and padding options tested on 100+ cards.
+- **Performance profiling** — **more than 2300** \{algorithm, method, data length\} combinations; sub-millisecond resolution despite the card having **no on-card timer**.
+- **Installed packages** — scan for **89** `java.*`, `javacard*.*`, `org.globalplatform.*`, `visa.openplatform.*` packages via a purpose-crafted CAP file.
+- **RSA/ECC keys and signatures** — automatic on-card key generation; **millions of keys/signatures** generated, exported and analysed (this kind of analysis of key distributions is what can reveal biased key generation, cf. ROCA).
+- **Presentation** — interactive web pages from the collected data.
+
+<KeyPoints>
+
+- Slow CPU + tiny RAM → **coprocessors** for 3DES/AES/SHA/RSA/ECC; faster and side-channel hardened. Software AES ~50× slower.
+- Timing: ms (sym/hash/RNG), tens of ms (I/O), hundreds of ms (asym), **seconds (RSA keygen)**. Target ≤ 1–1.5 s per operation.
+- RSA up to 2048 common (4096 possible), ECC up to 256 common (521 possible).
+- JCAlgTest: algorithm support, performance, packages, key analysis for 100+ cards.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-09", "smartcards-23", "smartcards-45"]} />
+
+## Communication: APDU and ISO 7816
+
+### The big picture
+
+A user application (merchant terminal GUI, banking-transfer GUI, browser doing TLS client authentication…) calls the **OS smart-card API** (PC/SC on Windows/Linux/macOS; `javax.smartcardio` from Java), which drives the **smart-card reader**; data travel over the **contact or contactless transmission** to the card's **I/O manager**, which dispatches them to the **card application** (EMV applet for payments, SIM applet for GSM, OpenPGP applet, U2F/FIDO applet…) running on the **card OS**. Everything above the reader is the untrusted host; the card is the trusted part.
+
+```mermaid
+flowchart TB
+  A["User application"] --> B["OS smart card API (PC/SC)"]
+  B --> C["Smart card reader"]
+  C --> D["Contact / contactless transmission"]
+  D --> E["Card I/O manager"]
+  E --> F["Card application (applet)"]
+  F --> G["Card OS"]
+```
+
+### APDU — beyond the slides (ISO/IEC 7816-4)
+
+<Definition term="APDU (Application Protocol Data Unit)">
+
+The message unit between reader and card, defined in **ISO/IEC 7816-4**. Communication is strictly **command–response, master–slave**: the host sends a *command APDU*, the card always answers with exactly one *response APDU*. The card never speaks on its own.
+
+</Definition>
+
+**Command APDU:**
+
+| Field | Size | Meaning |
+|---|---|---|
+| CLA | 1 B | Class byte (e.g. `00` ISO, `80` proprietary/GlobalPlatform, `84` = with secure messaging) |
+| INS | 1 B | Instruction (e.g. `A4` SELECT, `20` VERIFY, `B0` READ BINARY, `84` GET CHALLENGE) |
+| P1, P2 | 1 B each | Instruction parameters |
+| Lc | 0, 1 or 3 B | Length of command data |
+| Data | Lc B | Command data |
+| Le | 0–3 B | Maximum expected response length |
+
+**Response APDU:** `[data] SW1 SW2` — the two **status words**. `90 00` = success; `69 82` = security status not satisfied; `6A 82` = file/application not found; `63 Cx` = verification failed, **x tries remaining**; `69 83` = authentication method blocked.
+
+Short APDUs carry up to **255 bytes** of command data and up to **256** bytes of response; *extended* APDUs up to 65 535/65 536 bytes (not supported by all cards/readers). After power-up/reset the card sends an **ATR (Answer To Reset)** describing its protocol parameters; the transport protocol is **T=0** (byte-oriented) or **T=1** (block-oriented) for contact cards.
+
+Applications on a card are addressed by an **AID (Application Identifier)**, 5–16 bytes: a 5-byte registered provider ID (RID) plus up to 11 bytes of proprietary extension (PIX). The host first **SELECTs** an applet by its AID; following APDUs go to the selected applet.
+
+```mermaid
+sequenceDiagram
+  participant H as Host (PC/SC)
+  participant C as Card
+  H->>C: reset / power on
+  C-->>H: ATR
+  H->>C: 00 A4 04 00 Lc AID  (SELECT by AID)
+  C-->>H: 90 00
+  H->>C: 00 20 00 01 04 PIN  (VERIFY)
+  C-->>H: 63 C2  (wrong, 2 tries left)
+  H->>C: 00 20 00 01 04 PIN  (VERIFY)
+  C-->>H: 90 00
+  H->>C: 80 xx P1 P2 Lc data  (applet-specific command)
+  C-->>H: response data + 90 00
+```
+
+<Callout type="warning" title="APDUs are plaintext by default">
+
+Plain APDUs are **neither encrypted nor authenticated**. Anyone on the host (malware) or on the line (sniffer, contactless eavesdropper) sees and can modify them — including a PIN sent in a VERIFY command. Sensitive exchanges therefore use **secure messaging / a secure channel** (next section) or a trusted PIN pad in the reader.
+
+</Callout>
+
+Build a command APDU field by field and decode a response status word:
+
+<ApduLab />
+
+<KeyPoints>
+
+- Stack: user app → OS smart-card API (PC/SC) → reader → contact/contactless → card I/O manager → applet → card OS.
+- Command APDU: **CLA INS P1 P2 [Lc data] [Le]**; response: **[data] SW1 SW2**, `9000` = OK, `63Cx` = x tries left.
+- Card is a passive slave; ATR after reset; applets selected by AID.
+- Plain APDUs have no confidentiality or integrity → secure channel.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-10", "smartcards-24", "smartcards-46"]} />
+
+## JavaCard and GlobalPlatform
+
+### JavaCard
+
+<Definition term="JavaCard">
+
+A platform for **user-programmable smartcards**: applets are written in a restricted **subset of Java**, compiled, converted to a compact **CAP file**, and executed by the **JavaCard Virtual Machine** inside the **JavaCard Runtime Environment (JCRE)** on the card. The **JavaCard API is open**; card internals and vendor extensions are proprietary. Alternatives: .NET cards, MULTOS.
+
+</Definition>
+
+**Development process (slide):**
+
+1. Write a class that **extends `javacard.framework.Applet`**.
+2. **Compile** Java → `*.class` (old Java binary format, the slide says "Java 1.3").
+3. **Convert** `*.class` → `*.cap` / `*.jar` with the **JavaCard Converter**.
+4. **Upload** the CAP file to the card (e.g. **GlobalPlatformPro**, `gp` tool).
+5. **Install** the applet on the card (GlobalPlatformPro) → instance created and registered under its AID.
+6. Write the **host (user) application** in Java (`javax.smartcardio.*`) or another language.
+7. **Use the applet** by sending **APDUs**.
+
+```mermaid
+flowchart LR
+  S["Applet source (extends Applet)"] --> CL["javac: .class"]
+  CL --> CV["JavaCard Converter: .cap"]
+  CV --> UP["Upload (GlobalPlatformPro)"]
+  UP --> IN["Install applet instance"]
+  IN --> USE["Host app sends APDUs (javax.smartcardio)"]
+```
+
+**Key properties of the JavaCard environment** (beyond the slides, standard JavaCard Classic facts):
+
+- **Language subset**: no threads, no `float`/`double`, no `String` class, `int` is optional; the main integer type is the 16-bit `short`. No guaranteed garbage collection — objects are allocated **once in `install()`** and reused.
+- **Persistent vs. transient memory**: objects and arrays are by default **persistent** (EEPROM) and survive power loss; **transient arrays** (`JCSystem.makeTransientByteArray`) live in RAM and are cleared on reset or deselect — used for session keys and intermediate values (faster, and no remanence in EEPROM).
+- **Atomic transactions**: `JCSystem.beginTransaction()` / `commitTransaction()` make multiple persistent updates atomic, protecting against **card tearing** (removing the card mid-operation).
+- **Applet lifecycle callbacks**: `install()` (static, creates the instance and calls `register()`), `select()`, `process(APDU)` (handles each command), `deselect()`.
+- **Applet firewall**: each applet's objects are isolated in its own context; sharing only via explicit `Shareable` interfaces.
+
+```java
+public class MyApplet extends javacard.framework.Applet {
+  private OwnerPIN pin = new OwnerPIN((byte) 3, (byte) 8); // 3 tries, max 8 digits
+  public static void install(byte[] buf, short off, byte len) {
+    new MyApplet().register();
+  }
+  public void process(APDU apdu) {
+    if (selectingApplet()) return;
+    byte[] buf = apdu.getBuffer();
+    switch (buf[ISO7816.OFFSET_INS]) {
+      case (byte) 0x20: verifyPin(apdu); break;
+      case (byte) 0x50: if (!pin.isValidated()) ISOException.throwIt(ISO7816.SW_SECURITY_STATUS_NOT_SATISFIED);
+                        sign(apdu); break;
+      default: ISOException.throwIt(ISO7816.SW_INS_NOT_SUPPORTED);
+    }
+  }
+  // ...
+}
+```
+
+### PIN handling
+
+The card itself **enforces the PIN policy** ("PIN before sign") — the host cannot bypass it because the key never leaves the card. JavaCard's `OwnerPIN` class keeps a **try counter** (e.g. 3 attempts); after exhausting it the PIN is **blocked** and can only be unblocked with a longer **PUK** (PIN Unblocking Key) or by the issuer. The validated flag is kept in RAM (transient) and cleared on card reset; applets usually also call `pin.reset()` in `deselect()`.
+
+<Callout type="tip" title="Implementation detail that matters: decrement first">
+
+A correct implementation **decrements the try counter in persistent memory *before* comparing** the PIN, and restores it only after a correct comparison. Otherwise an attacker can observe (e.g. by power analysis) that the comparison failed and **cut the power before the counter is decremented** — giving unlimited guesses. The comparison itself must be **constant-time** (no early exit on first wrong digit) to avoid timing leaks.
+
+</Callout>
+
+The try counter makes a short PIN strong: with a 4-digit PIN and 3 tries, a thief guesses correctly with probability $3/10^4 = 0.03\%$, instead of certainly within $10^4$ tries.
+
+Try the decrement-first rule against an attacker who cuts power after a failed comparison:
+
+<PinTryLab />
+
+### GlobalPlatform — beyond the slides (named on the slides via GlobalPlatformPro)
+
+<Definition term="GlobalPlatform (GP)">
+
+An industry specification for **card content management**: how applications (CAP files) are securely **loaded, installed, deleted** and how keys are managed on multi-application cards. The **Issuer Security Domain (ISD, "card manager")** holds the issuer's keys; only someone who can **authenticate to the ISD** via a **Secure Channel Protocol (SCP)** may load or delete applets. GlobalPlatformPro (`gp`) is an open-source tool implementing it.
+
+</Definition>
+
+The secure channel uses static card keys (typically three: **ENC**, **MAC**, **DEK**) shared with the issuer. **SCP02** is based on 3DES, **SCP03** on AES. The handshake (simplified, SCP03-style):
+
+```mermaid
+sequenceDiagram
+  participant H as Host (issuer tool)
+  participant C as Card (ISD with static keys)
+  H->>C: INITIALIZE UPDATE (host challenge)
+  Note over C: derive session keys from static keys and both challenges
+  C-->>H: key info, card challenge, card cryptogram
+  Note over H: derive same session keys, verify card cryptogram
+  H->>C: EXTERNAL AUTHENTICATE (host cryptogram, C-MAC)
+  Note over C: verify host cryptogram and MAC
+  C-->>H: 90 00 (channel open)
+  H->>C: LOAD / INSTALL commands with C-MAC (and C-ENC)
+```
+
+What it achieves:
+
+- **Mutual authentication** of host and card (both prove knowledge of the static keys via cryptograms over **fresh challenges** → **replay protection**).
+- **Fresh session keys** per session (derived from the static keys and the challenges/counter) — compromise of one session's traffic does not reveal the static keys.
+- **Integrity** of every following command (**C-MAC**, MAC chaining), optionally **confidentiality** (C-ENC) and protected responses (R-MAC/R-ENC in SCP03); DEK encrypts keys being loaded.
+
+<Callout type="history" title="Default keys">
+
+Development cards ship with publicly known default GP keys (the test key `40 41 42 … 4F`). Production cards must be **personalised with unique keys** (usually diversified from an issuer master key and the card's serial number), otherwise anyone can load or delete applets.
+
+</Callout>
+
+<KeyPoints>
+
+- JavaCard dev: extend `Applet` → compile → **convert to CAP** → **upload & install via GlobalPlatform(Pro)** → host app (`javax.smartcardio`) → **APDUs**.
+- JavaCard: Java subset (short, no threads/float/strings), persistent EEPROM vs. transient RAM, atomic transactions, applet firewall.
+- PIN enforced **on the card** with try counter (OwnerPIN); decrement **before** compare; constant-time compare.
+- GlobalPlatform: card content management; Secure Channel Protocol (SCP02 3DES, SCP03 AES) = challenge–response mutual auth + session keys + C-MAC/C-ENC.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-11", "smartcards-25", "smartcards-26"]} />
+
+## Applications and their protocols
+
+### Payment cards (EMV) — beyond the slides
+
+**EMV** (Europay–Mastercard–Visa) is the chip-card payment standard. The card holds a symmetric key derived from the issuer's master key (shared only with the **issuing bank**) and often an RSA key pair certified by the issuer and the payment scheme.
+
+- **Offline data authentication** lets the terminal check the card is genuine: **SDA** (static signed data – card just presents issuer-signed data → can be **cloned/replayed**), **DDA** (card **signs a terminal challenge** with its own private key → anti-cloning), **CDA** (card signs the challenge *and* the transaction cryptogram).
+- **Cardholder verification**: offline PIN (checked **by the card**, optionally enciphered), online PIN (checked by the bank), signature, or none.
+- **Transaction authorisation**: the card computes an **Application Cryptogram** — a MAC over transaction data (amount, currency, date, the terminal's **Unpredictable Number**, the card's **Application Transaction Counter (ATC)**…). An **ARQC** requests online authorisation, a **TC** approves, an **AAC** declines. The bank verifies the ARQC with its copy of the key and replies with an authorisation response.
+
+```mermaid
+sequenceDiagram
+  participant C as Card
+  participant T as Terminal
+  participant B as Issuing bank
+  T->>C: SELECT payment application
+  T->>C: READ RECORD (card data, certificates)
+  T->>C: INTERNAL AUTHENTICATE (random) for DDA
+  C-->>T: signature over random
+  T->>C: VERIFY (offline PIN)
+  C-->>T: 90 00
+  T->>C: GENERATE AC (amount, unpredictable number)
+  C-->>T: ARQC = MAC_K(amount, UN, ATC ...)
+  T->>B: ARQC + transaction data
+  B-->>T: approve (ARPC)
+```
+
+<Callout type="history" title="Chip and PIN is broken (Murdoch, Drimer, Anderson, Bond, 2010)">
+
+A man-in-the-middle device between a stolen card and the terminal answered the terminal's VERIFY command with `90 00` ("PIN OK") for **any** PIN, without forwarding it to the card. The card believed no PIN was used, the terminal believed the PIN was verified, and the results were not cross-checked in an authenticated way. Lesson: **every security-relevant result must be authenticated by the card/bank** (the PIN result must be inside the MAC'd data and checked). Later work ("pre-play" attacks, 2014) exploited terminals generating **predictable "unpredictable numbers"** — a freshness failure that allowed pre-recording valid cryptograms.
+
+</Callout>
+
+### SIM cards (GSM) — beyond the slides
+
+The SIM is trusted **by the mobile operator**. It stores the subscriber key $K_i$ (128 bits), shared only with the operator's authentication centre, and never reveals it.
+
+```mermaid
+sequenceDiagram
+  participant SIM as SIM (Ki)
+  participant P as Phone
+  participant N as Network (AuC knows Ki)
+  N->>P: RAND (128 bit challenge)
+  P->>SIM: RUN GSM ALGORITHM (RAND)
+  SIM-->>P: SRES = A3(Ki, RAND) and Kc = A8(Ki, RAND)
+  P->>N: SRES (32 bit)
+  Note over N: compare with expected SRES
+  Note over P,N: radio link encrypted with Kc (64 bit)
+```
+
+Weaknesses: GSM authentication is **one-way** (the network is not authenticated → fake base stations), and the early **COMP128-1** algorithm used for A3/A8 was weak — chosen-RAND queries to the SIM allowed **extraction of $K_i$ and SIM cloning**. 3G/4G **AKA** added mutual authentication (the network proves knowledge of the key with a MAC and a sequence number).
+
+### Electronic passports and eID — beyond the slides
+
+ICAO 9303 ePassports (contactless chip) use:
+
+- **Passive Authentication** — the data groups (name, photo…) are hashed and **signed by the issuing state** (Document Signer certified by the Country Signing CA) → detects modification, **not cloning**.
+- **Active / Chip Authentication** — the chip proves possession of a **private key stored in the chip** via challenge–response → **anti-cloning**.
+- **BAC** (Basic Access Control) — session keys derived from the printed **MRZ** (document number, birth date, expiry) → the chip only talks to someone who has optically read the page (anti-skimming). The MRZ has **low entropy**, so recorded BAC sessions can be brute-forced; **PACE** (password-authenticated key exchange) replaces it.
+- **Extended Access Control / Terminal Authentication** — only authorised terminals (with certificates) can read fingerprints.
+
+<Compare title="Passive vs. active authentication (ePassport)" left="Passive Authentication" right="Active / Chip Authentication" rows={[
+  ["Mechanism", "Issuer signature over stored data", "Chip signs/answers a fresh challenge with its private key"],
+  ["Detects modification", "Yes", "–"],
+  ["Prevents cloning", "No (signed data can be copied)", "Yes (private key cannot be read out)"],
+  ["Needs crypto in chip", "No (only storage)", "Yes"],
+]} />
+
+### FIDO2 / WebAuthn tokens (slides)
+
+- The **FIDO Alliance** of major companies created **U2F**; it was extended and moved under the **W3C as WebAuthn**: U2F → FIDO2 → WebAuthn.
+- Many tokens exist, including **open hardware** (SoloKey).
+- **Android and iOS** added systematic FIDO support **since 2019**: the phone acts as a FIDO2 token with its **secure enclave** used for storage and execution. **Passkeys** = cross-platform FIDO2 authentication (laptop + mobile).
+- Why it mostly solves **phishing**: the token creates a **per-site key pair** and signs a challenge together with the **origin (URL)** reported by the browser — a fake site gets a signature bound to the wrong origin (or no credential at all), which the real site rejects.
+
+### Cryptocurrency hardware wallets (slides)
+
+- **Trezor One** — the first hardware wallet, **Czech Republic, 2013**. Seed generated and stored inside; PIN unlocks the wallet and signing. Crypto runs on a general-purpose **STM32 MCU** (no SE):
+  - side-channel attacks on the private key during use (not very relevant in practice),
+  - **fault-induction attack during PIN verification** (~200 USD device to bypass the PIN).
+- **Ledger Nano S** — cryptographic **smartcard (SE) + MCU + display**; seed stored and operations executed **inside the SE** (CC EAL5+ certified chip, proprietary BOLOS OS) → side-channel and fault attacks **very difficult**. But the SE is **proprietary** → you must **trust** its implementation; the seed could be exfiltrated by a bug or **backdoor**.
+- SEs in wallets are used for **ECDSA, EdDSA, TRNG**: generate a new wallet seed, sign transactions, protected seed storage (Coldcard, Cobo Vault, Trezor, Ledger).
+- **Open-source wallet with two different SEs** (Coldcard Mk4 on the slide): split trust between multiple proprietary vendors — **two SEs from different vendors**, **seed split into three shares: MCU, SE1, SE2**. This decreases the trust required in a single SE vendor and its supply chain. *Is the trust issue completely solved?* No — you still trust the MCU firmware that combines the shares, the device manufacturer/supply chain, the display/RNG, and that the vendors don't collude or share the same flaw.
+
+<Compare title="Trezor One vs. Ledger Nano S" left="Trezor One" right="Ledger Nano S" rows={[
+  ["Where the seed lives / crypto runs", "General-purpose STM32 MCU", "Inside a certified secure element"],
+  ["Physical attack resistance", "Low: fault injection bypasses PIN (~200 USD)", "High: SCA and fault attacks very difficult"],
+  ["Openness / auditability", "Open source", "Proprietary SE – must trust vendor (bug/backdoor risk)"],
+]} />
+
+<KeyPoints>
+
+- EMV: card MACs transaction data with a bank-shared key (ARQC); DDA/CDA prevent cloning; PIN result must be authenticated (2010 no-PIN MITM).
+- SIM: challenge–response with Ki inside SIM (SRES, Kc); GSM one-way; COMP128-1 allowed Ki extraction.
+- ePassport: passive auth (signature, no anti-clone), active/chip auth (anti-clone), BAC/PACE access control.
+- FIDO2/WebAuthn: per-site keys bound to origin → phishing resistant; phones act as tokens since 2019 (passkeys).
+- Wallets: MCU-only (Trezor One, PIN bypass by fault) vs SE (Ledger, but proprietary); two-SE split seed reduces vendor trust.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-12", "smartcards-27", "smartcards-28", "smartcards-29"]} />
+
+## Attacks and countermeasures
+
+The lecture's conclusion: smartcards **can still be attacked — bugs, side-channel leakage, fault injection** — typically requiring special knowledge and/or equipment, but they are **still far more secure than a standard PC**. Attacks are classified by how much physical access and damage they need:
+
+| Class | Examples | Typical countermeasures |
+|---|---|---|
+| **Non-invasive, passive** (side channels) | Timing, **simple/differential power analysis (SPA/DPA)**, EM analysis | Constant-time code, **masking**/blinding, random delays and dummy operations, noise generators, hardened coprocessors |
+| **Non-invasive / semi-invasive, active** (fault injection) | **Voltage and clock glitches** via reader pins, **laser** and EM pulses | Voltage/frequency/light/temperature **sensors**, internal clock, redundant computation and result checks, signature verification after signing |
+| **Invasive** | Decapsulation, **micro-probing** of buses, focused-ion-beam circuit edits, reverse engineering of the layout | **Active shield** meshes, bus and memory **encryption**, scrambled layout, tamper response (erase keys) |
+| **Logical** | Implementation bugs, API misuse, **ill-typed applets** (type confusion) if code upload is not controlled, card tearing, protocol flaws | Code review, on-card bytecode verification, controlled loading via GlobalPlatform keys, atomic transactions, protocol analysis |
+| **Protocol / system** | Eavesdropping and **cloning** of fixed-ID tags, **relay attacks** on contactless cards, MITM between card and terminal | Challenge–response with fresh nonces, authenticated results, distance bounding, user confirmation on trusted display |
+
+Match each attack class to the countermeasures that address it:
+
+<AttackMatchLab />
+
+<Callout type="history" title="Real incidents in certified smartcards (CRoCS research)">
+
+**ROCA (2017)** — "Return of Coppersmith's Attack" (Nemec, Sys, Svenda, Klinec, Matyas, ACM CCS 2017). The RSA key-generation library of Infineon chips — **certified** under CC and FIPS 140-2 — generated primes of a special structure. The structure is **visible from the public key alone** (fingerprint) and lets the modulus be factored with a variant of Coppersmith's method at feasible cost for 1024- and 2048-bit keys. Affected: hundreds of thousands of national eID cards (e.g. Estonia), TPMs and security tokens. Root cause: an unscrutinised, proprietary key-generation algorithm; it was found by statistical analysis of **many generated public keys** — the kind of data the JCAlgTest key module collects.
+
+**Minerva (2019)** — timing leakage of the **ECDSA nonce bit-length** in, among others, a certified smartcard (Athena IDProtect); collecting many signatures with their timings and solving a **lattice problem** recovers the private key.
+
+Both illustrate the slide: *designed for security and certified ≠ secure*.
+
+</Callout>
+
+<Timeline items={[
+  { year: "2010", title: "EMV no-PIN MITM", text: "Terminal told PIN verified while card was never asked (Murdoch et al.)." },
+  { year: "2013", title: "Trezor One", text: "First hardware wallet (Czech Republic); later shown vulnerable to fault-induced PIN bypass on its MCU." },
+  { year: "2017", title: "ROCA", text: "Infineon RSA keygen in certified chips: keys factorable from the public key." },
+  { year: "2017", title: "Myst (ACM CCS)", text: "Multiparty signatures on 120 JavaCards, robust against bugs and backdoors." },
+  { year: "2019", title: "FIDO on phones / Minerva", text: "Android and iOS support FIDO; Minerva timing leak in ECDSA of certified card." },
+]} />
+
+<KeyPoints>
+
+- Attacks: side channels (timing/power/EM), fault injection (glitch, laser), invasive (probing, FIB), logical bugs, protocol attacks (clone, relay, MITM).
+- Countermeasures: constant-time + masking, sensors + redundancy, shields + encryption + tamper response, verified code loading, authenticated protocol results.
+- ROCA and Minerva: flaws in **certified** products → certified ≠ secure; diversity/threshold schemes reduce single-vendor risk.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-13", "smartcards-30", "smartcards-31"]} />
+
+## The closed ecosystem
+
+### Pains for users and developers
+
+- **Closed-source, IP-heavy, NDA-based** industry.
+- Vendors' primary customers are **large** (telco, payment); **little interest in small/niche users (under 100k units)**.
+- Important APIs are **proprietary or inaccessible** (ARM TrustZone, proprietary JavaCard packages, detailed specs).
+- **Supply-chain issues**: resellers; hard to *securely* obtain a genuine card.
+
+**What is open:** the **JavaCard API** for applets, an **open-source JavaCard toolchain**, **Common Criteria and FIPS 140-2 certificates** (with many details omitted), and **community-shared reverse-engineering** results.
+
+### How to analyse real-world use of a technology
+
+Method from the paper *"The adoption rate of JavaCard features by certified products and open-source projects"* (Zaoral, Dufka, Švenda, CARDIS 2023):
+
+1. **Collect a representative sample** (ideally "all") — e.g. all open-source JavaCard projects on GitHub (the *javacard-curated-list*).
+2. **Establish significance** — number of developers, forks, stars, Google search trends, sales statistics.
+3. **Analyse the level and style of use** — e.g. static code analysis of JavaCard keywords and constants; ideally **trends over time** (git history).
+
+Findings: JavaCard API 2.1.0–3.2 introduced **583 constants**; **404 (69.3%) are completely unused**; **only 42 constants (7.2%) are used in more than 25 projects**; popularity changes over time. Caveat: is the open-source ecosystem representative? There are likely **two orders of magnitude more developers in the closed domain**, and proprietary applets with proprietary APIs may behave differently.
+
+<KeyPoints>
+
+- Industry is closed, NDA-based, serves large customers; open parts: JavaCard API, toolchain, certificates, community RE.
+- Usage analysis: sample → significance → static analysis over time. 583 constants, 69.3% unused, 42 (7.2%) used in more than 25 projects.
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-32", "smartcards-47"]} />
+
+## Threshold and multiparty signing
+
+<Definition term="Threshold (multiparty) cryptography">
+
+The private key is **never present in one place**: it is split into shares held by $n$ parties, and any $k$ of them (a **$k$-of-$n$ threshold**) cooperate in a protocol to produce **one ordinary signature** (or decryption, or authentication) — without reconstructing the key. Compare with *multiple signatures*, where each party produces its own separate signature.
+
+</Definition>
+
+<Compare title="Multiple signatures vs. multiparty (threshold) signature" left="Multiple signatures" right="Multiparty signature" rows={[
+  ["Output", "n separate signatures, one per signer", "**One** signature, indistinguishable from a normal one"],
+  ["Keys", "Each signer has a full independent key", "One key, split into shares; never reconstructed"],
+  ["Verifier", "Must know the policy and check all signatures", "Verifies one standard signature (compatible with existing systems)"],
+  ["Compromise of one device", "Its own signature is forgeable", "Nothing – fewer than k shares are useless"],
+]} />
+
+### Smart-ID (Baltic states)
+
+- Used by **banks in the Baltic states, more than 3 million active users**.
+- Recognised as a **Qualified Signature Creation Device (QSCD)** under **Regulation (EU) No 910/2014 (eIDAS)**.
+- Signature computed **collaboratively** by (1) the **user's mobile device** (3072-bit RSA share) and (2) the **Smart-ID service provider** (3072-bit RSA share) — a **2-of-2 two-party RSA** scheme.
+- **The whole signing key is never present at one place**; the **service provider alone cannot** compute a valid signature.
+- The resulting signature is a **6144-bit RSA signature** → **compatible with existing verification systems**.
+
+```mermaid
+sequenceDiagram
+  participant U as User phone (share 1, 3072b)
+  participant S as Smart-ID server (share 2, 3072b)
+  participant V as Verifier
+  U->>S: partial signature over document hash
+  Note over S: adds its own partial signature
+  S-->>V: one 6144-bit RSA signature
+  Note over V: standard RSA verification
+```
+
+### Myst and SmartHSM
+
+**Myst** (UCL + Masaryk University, ACM CCS 2017) builds a **high-speed, multi-tenant** multiparty signing/decryption device from **120 JavaCard smartcards** from **different vendors**. Because the key is split across cards in a quorum, the system is **robust against bugs and backdoors** in individual chips: a backdoored card alone leaks only a useless share. With **3 cards per quorum**, **120 cards = 40 quorums**, achieving **300+ decryptions/s** and **80+ signatures/s**.
+
+Open-source JavaCard threshold implementations from CRoCS (notably Antonín Dufka): **JCMathLib** (base library for ECC operations on JavaCards), **JCMint** (threshold e-cash mint for Cashu), **JCFROST** (threshold **EC Schnorr** signatures, FROST), **J2ECDSA / JC2pECDSA** (two-party ECDSA).
+
+<KeyPoints>
+
+- Threshold k-of-n: one key, shares on different devices, one standard signature; no single point of compromise.
+- Smart-ID: 2-of-2 RSA, phone 3072b + server 3072b → 6144b RSA signature; server alone cannot sign; QSCD under eIDAS (910/2014); >3M users.
+- Myst: 120 cards, 3/quorum → 40 quorums, 300+ dec/s, 80+ sig/s; robust to backdoored chips.
+- Threshold schemes + vendor diversity = practical answer to "must I trust the proprietary SE?".
+
+</KeyPoints>
+
+<Quiz ids={["smartcards-14", "smartcards-15", "smartcards-33", "smartcards-48"]} />
+
+## Conclusions
+
+- Smartcards are **massively deployed (~$10 \times 10^9$ per year)**, mainly because of security: banking, SIM, access control; **secure storage** of encryption/signature keys — with **on-card asymmetric key generation** (the private key is born inside and never leaves); **secure code execution**; and interesting protocols (multiparty signing).
+- **Limited memory (~100 kB) and CPU power (8–32 bit, 5–50 MHz)**: a low-cost small computer designed specifically for security; crypto accelerated by **coprocessors**.
+- **Can still be attacked** (bugs, side-channel leakage, fault injection) — typically needs special knowledge/equipment — but still **far more secure than a standard PC**.
+
+## Exam cheat sheet
+
+**Trust vocabulary**
+- *Untrusted*: cannot enforce policy → add protection (encrypt/sign/E2E); cannot fail us.
+- *Trusted* (TCSEC/Orange Book): relied upon; **failure may break** the policy. Bell–LaPadula: trusted subjects exempt from MAC policy.
+- *Trustworthy* (Black's Law): good reasons to trust (tested, scrutinised); subjective. **Trusted ≠ trustworthy.**
+- *Secure/trusted element*: added to **increase** security vs. the system without it.
+- *TCB*: all HW/FW/SW critical to security; small = good (KISS).
+
+**What SEs solve**: secure storage; tamper-resistant secrets; secure crypto computation; HW root of trust; unspoofable logging; policy enforcement (PIN before sign, four eyes); portable/embeddable/low power.
+
+**Card types**: (1) fixed-ID RFID under 5 ¢ (2) memory under 1 KB ~10 ¢ (3) PIN memory under 5 KB under 1 USD (4) crypto card (MIFARE Classic ~1 USD, DESFire ~3 USD) (5) programmable (JavaCard, .NET, MULTOS, 2–30 USD) (6) CPU enclaves (TrustZone, SGX).
+
+**Hardware**: CPU 8–32 bit @ 5–50 MHz; EEPROM 32–200+ kB; RAM well under 10 kB; ROM (OS); TRNG; crypto coprocessor (3DES, AES, SHA, RSA-2048 (4096), ECC-256 (521), DH/ECDH, ECDSA). Software AES ~50× slower.
+**Market**: ~9–10 billion/yr (2020–23), flat ~10 billion since 2022, ~3 billion contactless; telco > payment.
+**Forms**: ISO 7816, SIM, USB, rings, implants, eSIM/iSIM. Hybrid = 2 chips; dual-interface = 1 chip, 2 interfaces. Card emulation: SE-based vs host-based (HCE).
+**Contact** ISO 7816-2: I/O, VCC, GND, CLK, RST (C1 VCC, C2 RST, C3 CLK, C5 GND, C7 I/O). **Contactless** ISO/IEC 14443 A/B, 13.56 MHz NFC, induction power, load modulation, multiple cards/reader. Battery → BLE, longer range, cost.
+
+**Protection**: attacker has physical access; tamper evidence / resistance / response (erase keys); SCA protection (timing, power, EM); periodic TRNG tests; approved algorithms; small TCB. **FIPS 140-2 Level 4**, **CC EAL4+–6+** ("+" = augmented). **Certified ≠ secure** (ROCA 2017, Minerva 2019).
+
+**Usage modes** (where is the key used?)
+
+| Mode | Key leaves SE? | Main attack |
+|---|---|---|
+| Fixed ID | – (no key) | eavesdrop + clone |
+| Secure carrier | yes, into PC | steal from PC during use |
+| Sign/encrypt device | never | misuse after PIN entered (oracle) / attack SE |
+| Verification device | never | fake the SE/sensor → need secure channel |
+| Root of trust (TPM) | never | measured boot, attestation |
+| Computational device | code+keys never | initial input, developer, supply chain |
+| Accelerator (HSM) | never | 10k+ USD, networked, custom modules |
+
+**Who trusts the SE**: payment card → bank; SIM → carrier; TPM → user (BitLocker) / remote verifier; TEE → content issuer; HSM → web admin; energy meter → utility; tachograph → compliance control; cloud KMS → user vs. cloud operator.
+
+**Performance**: ms (RNG/sym/hash), tens of ms (I/O), hundreds of ms (asym), seconds (RSA keygen); ≤ 1–1.5 s usable; ~kB/s throughput; non-linear in data length. JCAlgTest: since 2007, 360+ algs, 2300+ perf combos, 89 packages, JC API 2.0 (2000)–3.1 (2019), millions of keys.
+
+**APDU (ISO 7816-4)**: command `CLA INS P1 P2 [Lc data] [Le]`; response `[data] SW1 SW2`; `9000` OK, `63Cx` x tries, `6982` security status not satisfied. ATR after reset; T=0/T=1; SELECT by AID (5–16 B). Short APDU ≤ 255 B data. Plain APDUs: no confidentiality/integrity.
+
+**JavaCard dev**: extend `javacard.framework.Applet` → javac → **converter → CAP** → **upload + install (GlobalPlatformPro)** → host app `javax.smartcardio` → APDUs. Java subset (short, no threads/float/String), persistent vs transient memory, transactions (tearing), firewall. **PIN**: OwnerPIN try counter, decrement before compare, constant-time, PUK.
+**GlobalPlatform**: ISD/card manager controls applet load/install/delete; **SCP02 (3DES) / SCP03 (AES)**: INITIALIZE UPDATE (host challenge) → card cryptogram → EXTERNAL AUTHENTICATE (host cryptogram) → session keys, C-MAC/C-ENC; mutual auth + replay protection.
+
+**Applications**: EMV (ARQC = MAC over amount, UN, ATC; SDA clonable, DDA/CDA not; 2010 no-PIN MITM), SIM (SRES = A3(Ki,RAND), Kc = A8; one-way; COMP128-1 → Ki extraction), ePassport (PA signature, AA/CA anti-clone, BAC from MRZ low entropy → PACE, EAC), FIDO2/WebAuthn (U2F → FIDO2 → WebAuthn, origin-bound keys vs phishing, phones since 2019, passkeys), TPM, wallets (Trezor One 2013 CZ, STM32, ~200 USD fault PIN bypass; Ledger Nano S SE+MCU+display, proprietary; Coldcard 2 SEs, seed shares MCU/SE1/SE2).
+
+**Threshold**: k-of-n, one signature, key never in one place. **Smart-ID**: Baltic banks, >3M users, QSCD (Reg. 910/2014), phone 3072b + server 3072b → **6144b RSA**, 2-of-2, server can't sign alone. **Myst**: 120 cards, 3/quorum → 40 quorums, 300+ dec/s, 80+ sig/s, robust to bugs/backdoors. JCMathLib, JCMint, JCFROST, J2ECDSA.
+
+**Attacks → countermeasures**: SCA (timing/SPA/DPA/EM) → constant time, masking, noise; faults (glitch/laser) → sensors, redundancy; invasive (probing/FIB) → shield, bus encryption, tamper response; logical (bugs, ill-typed applets, tearing) → verification, GP-controlled loading, transactions; protocol (clone, relay, MITM) → challenge–response, authenticated results, distance bounding.
+
+**Ecosystem**: closed/NDA, big customers only (niche under 100k units ignored), proprietary APIs, supply chain; open: JavaCard API, toolchain, certificates, RE. JC constants: 583 total, 404 (69.3%) unused, 42 (7.2%) used in >25 projects.
+
+**Conclusion numbers**: ~$10 \times 10^9$/year; ~100 kB memory; 8–32 bit, 5–50 MHz; on-card asymmetric keygen; far more secure than PC but attackable.

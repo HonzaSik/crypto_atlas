@@ -1,0 +1,1155 @@
+A cipher such as AES has resisted more than two decades of mathematical cryptanalysis. Yet a cheap
+oscilloscope, a resistor and a few thousand measurements are enough to pull the AES key out of an
+unprotected microcontroller in minutes. The reason is simple: a real device does not compute an abstract
+function. It burns power, takes time, radiates electromagnetic fields, emits light and heat, and all of
+these physical effects depend on the data being processed, including the secret key. **Side-channel
+analysis (SCA)** exploits these unintended signals. This chapter (lecture L08, Łukasz Chmielewski) explains
+the attacker model, the main side channels (timing, cache, power, EM, optical, microarchitectural), the
+three classical power-analysis techniques **SPA, DPA and CPA**, and how implementations defend themselves.
+We also cover **fault attacks** (the active counterpart), which the lecture mentions as the next step.
+
+## Why side channels matter
+
+### Intuition: leaks in everyday life
+
+The lecture opens with two non-cryptographic examples that capture the whole idea.
+
+- **The snow roof.** A photo of a Dutch terraced house in winter: snow lies on every roof except one large
+  patch where it has melted. Police in the Netherlands used exactly this to find illegal cannabis farms:
+  the grow lamps heat the attic, and the heat melts the snow. Nobody "broke into" the house. The secret
+  (what happens inside) leaked through an unintended physical channel (heat).
+- **The cookies.** A parent asks a child "Are the cookies hidden downstairs?" – "No." "Upstairs?" – "No."
+  "In your car?" – "........No." The *answer* is the same every time, but the *hesitation* (response
+  time) reveals the truth. This is precisely a **timing attack**: the output is correct, yet how long it
+  takes to produce it leaks information.
+
+<Definition term="Side channel">
+
+Any **unintentional** signal emitted by a real implementation that gives the attacker a (blurry) view of
+the algorithm's **internal computations**. Examples: execution or reaction **time**, **power**
+consumption, **electromagnetic (EM)** emission, **sound**, light (photon emission), heat.
+
+</Definition>
+
+<Definition term="Side-channel attack (SCA)">
+
+An attack that recovers secret data (usually the key, sometimes the plaintext) by measuring and
+statistically processing side-channel signals of a device while it computes, typically combined with
+knowledge of inputs or outputs. It attacks the **implementation**, not the mathematical algorithm.
+
+</Definition>
+
+### Embedded crypto devices
+
+The main targets are **embedded cryptographic devices**: smart meters, phones, garage and car remote
+keys (key fobs), smart cards (bank, transport, ID), access tokens, electronic ID documents (passports, ID
+cards), payment terminals, hardware wallets. These devices share three properties that make SCA
+realistic:
+
+1. they hold a secret key and use it repeatedly,
+2. they are **in the attacker's hands** (the owner, a thief or a finder may be the attacker),
+3. they are small and simple, so their physical signals are clean and easy to measure.
+
+The lecture's "types of side channels" slide shows a researcher feeding a stack of devices (a card, a SIM
+chip, a microchip) and observing three kinds of output: a **power waveform**, **light**, and
+**radiated (EM) waves**. The "implementation attacks" slide shows the three classic tools: a **probe
+needle** on a circuit board (physical access / probing / fault injection), a **stopwatch** (timing) and an
+**oscilloscope setup** (power/EM measurement).
+
+### Blackbox vs greybox
+
+<Definition term="Blackbox scenario">
+
+The cryptographic function is a black box parameterised by a key that maps plaintext to ciphertext. The
+adversary sees only plaintext/ciphertext pairs and tries to recover the key or plaintext. Security in
+this model is the subject of **classical cryptanalysis**.
+
+</Definition>
+
+<Definition term="Greybox scenario">
+
+The crypto runs on a real device (microcontroller, FPGA, ASIC, …). Besides plaintext/ciphertext pairs,
+the adversary can **measure physical quantities** near the device (time, power, EM, sound) – a limited,
+noisy window into internal computations called **leakage**. Goal is still key or plaintext recovery.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  P[Plaintext] --> D[Cryptographic device]
+  D --> C[Ciphertext]
+  D -.-> L["Leakage (time, power, EM, sound)"]
+  L -.-> A[Attacker]
+  P --> A
+  C --> A
+```
+
+<Callout type="exam" title="Key sentence">
+
+**Security in the blackbox scenario does not imply security in the greybox scenario.** AES is secure as a
+mathematical function, but an AES *implementation* can leak its key byte by byte. Side-channel security
+is a property of the implementation (code + hardware), not of the algorithm.
+
+</Callout>
+
+<Compare title="Classical cryptanalysis vs side-channel analysis" left="Classical (blackbox)" right="Side-channel (greybox)" rows={[
+  ["Attacker sees", "Inputs/outputs only", "Inputs/outputs **plus** physical leakage"],
+  ["Target", "The algorithm (mathematics)", "The implementation (software + hardware)"],
+  ["Typical cost for AES-128", "$\\approx 2^{128}$ (brute force)", "$16 \\times 256$ guesses with enough traces (divide and conquer)"],
+  ["Fix", "Change/redesign the algorithm", "Change the implementation (constant time, masking, hiding)"],
+  ["Access needed", "Ciphertexts (often remote)", "Often physical proximity; timing/cache sometimes remote"],
+]} />
+
+### Attacker model
+
+Physical attacks are classified along two axes (this is standard terminology for smart-card attacks;
+the lecture's setups illustrate all of them).
+
+<Definition term="Passive vs active attack">
+
+A **passive** attack only **observes** the device during normal operation (timing, power, EM, optical
+emission). An **active** attack **manipulates** the device or its environment to make it misbehave, e.g.
+**fault injection** with voltage/clock glitches, EM pulses or a laser.
+
+</Definition>
+
+<Definition term="Invasive / semi-invasive / non-invasive">
+
+- **Non-invasive**: the device is not physically modified; the attacker uses its normal interfaces
+  (I/O, power supply, clock) and its emanations. Examples: timing, power analysis, EM with an external
+  probe, voltage/clock glitching.
+- **Semi-invasive**: the chip package is opened (**decapsulation**, e.g. with chemicals) but there is no
+  electrical contact with the chip's internal wires. Examples: EM micro-probing over the bare die,
+  photon-emission analysis, laser fault injection.
+- **Invasive**: direct electrical contact with or modification of the chip internals, e.g. micro-probing
+  needles on bus lines, circuit edits. Most powerful, most expensive, usually destructive.
+
+</Definition>
+
+<Compare title="Passive vs active physical attacks" left="Passive (side-channel analysis)" right="Active (fault injection)" rows={[
+  ["What the attacker does", "Measures leakage while device works normally", "Disturbs the computation (glitch, laser, EM pulse)"],
+  ["Device behaviour", "Correct outputs", "Faulty outputs or skipped checks"],
+  ["Examples", "Timing, SPA, DPA, CPA, EM, optical emission", "Bellcore RSA-CRT attack, DFA on AES, PIN-check skip"],
+  ["Detectability by device", "Practically undetectable", "Can be detected by sensors/redundancy checks"],
+  ["Main countermeasures", "Constant time, masking, hiding, blinding", "Redundancy, verify-before-output, sensors, shields"],
+]} />
+
+<Callout type="note" title="Who is the attacker?">
+
+In a smart-card or key-fob scenario, the device **owner** may be the attacker (e.g. cloning a transport
+card, extracting the key of a car remote, or a thief holding a stolen card). That is why such devices must
+protect the key even against someone with unlimited physical access – unlike a server in a locked data
+centre, whose main side-channel threat is remote timing or co-located software (cache attacks).
+
+</Callout>
+
+### Relevance today
+
+Side channels are not an academic curiosity. The lecture lists recent real-world results, several of
+them by the CRoCS group at Masaryk University:
+
+<Timeline items={[
+  { year: "2017", title: "ROCA", text: "Not a side channel but a related implementation flaw: Infineon's RSA key generation produced keys with a structure that allows factoring the public modulus (smart cards, TPMs, eID cards). CRoCS." },
+  { year: "2019 (Oct 3)", title: "Minerva", text: "Timing leakage of the bit-length of ECDSA nonces in smart cards and crypto libraries; with many signatures a lattice attack recovers the private key. CRoCS." },
+  { year: "2019 (Nov 13)", title: "TPM-FAIL", text: "Timing leakage of ECDSA/ECSchnorr nonces in TPM chips (Intel firmware TPM, STMicroelectronics TPM) allowed private-key recovery." },
+  { year: "2020 (May 28)", title: "LadderLeak", text: "Montgomery-ladder ECDSA implementations leaked less than one bit of the nonce via cache timing – still enough for key recovery." },
+  { year: "2021 (Jan 7)", title: "SCA on Google Titan", text: "EM side-channel attack extracting the ECDSA key from the secure element of the Google Titan security key." },
+  { year: "2024 (Mar 12)", title: "TPMScan", text: "Large-scale study of TPM chips (algorithms, properties, timing of cryptographic operations). CRoCS." },
+  { year: "2024 (Aug 30)", title: "EUCLEAK", text: "EM side-channel in the ECDSA implementation of Infineon secure elements (e.g. YubiKey 5 series)." },
+]} />
+
+<Callout type="history" title="Pattern behind the incidents">
+
+Most of these attacks target **nonces or exponents of public-key operations** (ECDSA, RSA). Leaking even a
+few bits of many ECDSA nonces is fatal, because lattice techniques turn partial nonce knowledge into the
+full private key. The leak itself is a timing or EM difference that depends on secret data.
+
+</Callout>
+
+<KeyPoints>
+
+- Side channel = unintentional physical signal (time, power, EM, sound, light, heat) depending on internal data.
+- Blackbox = classical cryptanalysis; greybox = plaintext/ciphertext **plus** leakage. Blackbox security does **not** imply greybox security.
+- Targets: embedded devices in the attacker's hands (smart cards, key fobs, meters, phones, tokens).
+- Passive (observe) vs active (fault injection); non-invasive / semi-invasive (decapsulation) / invasive (micro-probing).
+- Real incidents: Minerva, TPM-FAIL, LadderLeak, Titan, EUCLEAK (mostly ECDSA nonce leaks).
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-01", "side-channels-02", "side-channels-19"]} />
+
+## Timing attacks
+
+Timing attacks were among the **earliest** side-channel attacks because time is the easiest quantity to
+measure: no oscilloscope, often not even physical access. They work whenever the **execution time
+depends on secret data**.
+
+<Definition term="Timing attack">
+
+A side-channel attack that infers secret data from **how long** an operation takes, caused by
+secret-dependent branches, early exits, secret-dependent memory accesses (caches) or variable-time
+instructions. It can be applied to symmetric and asymmetric crypto and **can be exploited remotely**
+(over a network).
+
+</Definition>
+
+### PIN verification example
+
+The lecture's example checks a 4-digit PIN against the stored value `5902`:
+
+```text
+Process CheckPIN(pin[4])
+  int pin_ok = 0;
+  if (pin[0] == 5)
+    if (pin[1] == 9)
+      if (pin[2] == 0)
+        if (pin[3] == 2)
+          pin_ok = 1;
+  return pin_ok;
+```
+
+The function returns only "verified/rejected", but each correct leading digit lets one more `if` execute.
+So the times for the three inputs from the slide are ordered:
+
+| Input | Comparisons executed | Time |
+|---|---|---|
+| `[0,1,2,3]` | 1 (first digit wrong) | shortest |
+| `[5,3,0,2]` | 2 (first right, second wrong) | longer |
+| `[5,9,0,0]` | 4 (three right, fourth wrong) | longest |
+
+**The execution time increases as the input gets closer to `[5,9,0,2]`.** The attacker therefore attacks
+**one digit at a time**: try all 10 values of the first digit, keep the one that takes longest, then move
+to the second digit, and so on.
+
+<Formula title="Complexity with and without the timing leak">
+
+$$
+\text{brute force: } 10^4 = 10\,000 \text{ guesses} \qquad
+\text{with timing: } 4 \cdot 10 = 40 \text{ guesses (worst case)}
+$$
+
+In general, for a secret of $n$ symbols from an alphabet of size $a$: brute force $a^n$, digit-by-digit
+timing attack $n \cdot a$. For a 16-byte (128-bit) MAC tag or key compared byte by byte:
+$256^{16} = 2^{128}$ vs $16 \cdot 256 = 4096 = 2^{12}$ guesses. The leak turns an **exponential** search
+into a **linear** one.
+
+</Formula>
+
+Try the digit-by-digit attack on the check above, then turn on the constant-time comparison.
+
+<TimingAttackLab />
+
+<Callout type="exam" title="Typical exam question">
+
+*"Why is the PIN check vulnerable and how do you fix it?"* – Early exit: time reveals how many leading
+digits are correct, so the attacker guesses digit by digit ($n \cdot a$ instead of $a^n$). Fix: compare
+**all** digits every time and combine the results without branching, e.g.
+`diff |= pin[i] ^ ref[i]` for all `i`, then `pin_ok = (diff == 0)`. The same applies to MAC/tag
+verification (`memcmp` exits early) – use a constant-time comparison. (A real PIN check additionally needs
+a **retry counter**, decremented *before* the comparison, which caps the number of guesses at all.)
+
+</Callout>
+
+### Timing in square-and-multiply
+
+RSA decryption/signing and DH compute a modular exponentiation $x^e \bmod n$ with a secret exponent. The
+textbook **left-to-right square-and-multiply** algorithm (as on the slide):
+
+```text
+Process ModularExponentiation(x, e, n, l)   // returns x^e mod n
+  r = 1;
+  for j = l-1 down to 0
+    r = r^2 mod n            // square  (always)
+    if (bit j of e) == 1
+      r = r * x mod n        // multiply (only for 1-bits)
+  return r;
+```
+
+The **exponent-dependent branch** is the problem: a 1-bit costs a square **and** a multiply, a 0-bit only
+a square. The total time already reveals the Hamming weight of the exponent, and **Kocher (CRYPTO
+1996)** showed how to recover the whole exponent statistically: the attacker guesses the exponent bit by
+bit, simulates the computation for many known inputs, and keeps the guess for which the predicted time of
+the next operation best explains the variation of the measured total times. Kocher's paper attacked
+implementations of Diffie–Hellman, RSA and DSS.
+
+The same branch is also visible in the **power trace** – that is the SPA attack below ("Do you see
+another side-channel attack?").
+
+### Cache-timing attacks
+
+Fast software AES implements the S-box (and in optimised versions whole "T-tables") as a **lookup table
+(LUT)** in memory. Each S-box evaluation computes an index $j = \text{in} \oplus k$ and reads
+$y = \text{LUT}(j)$. The index depends on the key, so **which memory location is accessed depends on the
+key**.
+
+Modern CPUs have a **cache**: a small fast memory holding recently used memory lines. The lecture's
+animation goes:
+
+1. CPU needs `Sbox(input XOR key)` → the line is not in the cache: **cache miss** → slow load from memory,
+   the line (green) is copied into the cache.
+2. Next computation `Sbox(input' XOR key)` hits the same line → **cache hit** → fast.
+3. Another computation needs a different part of the table (red) → **cache miss** → slow, red line
+   loaded too.
+
+So the running time depends on which table entries were used, i.e. on $\text{in} \oplus k$. Knowing the
+inputs and observing the timing (or which cache lines are "hot") leaks information about the key.
+
+```mermaid
+flowchart LR
+  A["Index j = in XOR k"] --> B{"Line of LUT(j) in cache?"}
+  B -- "yes: cache hit" --> C[Fast access]
+  B -- "no: cache miss" --> D["Slow access, line loaded"]
+  C --> E["Total time depends on j, hence on k"]
+  D --> E
+```
+
+<Callout type="history" title="Literature from the slides">
+
+- P. Kocher, *Timing Attacks on Implementations of Diffie-Hellman, RSA, DSS, and Other Systems*, CRYPTO 1996.
+- D. Page, *Theoretical use of cache memory as a cryptanalytic side-channel*, 2002.
+- D. J. Bernstein, *Cache-timing attacks on AES*, 2005 – full AES key recovery from timing of a server's AES.
+
+</Callout>
+
+<Deep title="Cache attacks beyond the slides">
+
+Cache attacks do not need physical access: an attacker process running on the **same machine** (another
+user, another VM in the cloud, JavaScript in a browser) shares the cache with the victim. Well-known
+techniques are *Prime+Probe* (fill a cache set, let the victim run, measure which of your lines were
+evicted) and *Flush+Reload* (flush a shared line, wait, time how fast it reloads). Defences: avoid
+secret-dependent memory accesses altogether – bitsliced AES, or hardware AES instructions (AES-NI) that
+do not use tables in memory.
+
+</Deep>
+
+### Countermeasure: constant-time code
+
+<Definition term="Constant-time implementation">
+
+Code whose execution time, **memory access pattern** and **branches** do not depend on secret data. In
+practice: no secret-dependent `if`/loop bounds/early exits, no secret-dependent table indices, no
+variable-time instructions (e.g. some divisions) on secrets. "Constant time" means *independent of
+secrets*, not literally the same number of nanoseconds.
+
+</Definition>
+
+<Callout type="warning" title="Adding random delays is not enough">
+
+Random delays add noise but do not remove the dependency; averaging over more measurements cancels the
+noise. Constant-time code removes the signal itself.
+
+</Callout>
+
+<KeyPoints>
+
+- Timing leaks come from secret-dependent branches, early exits, cache behaviour, variable-time instructions.
+- PIN example: time grows with number of correct leading digits; digit-by-digit search $4 \cdot 10 = 40$ vs $10^4$.
+- 16-byte compare: $16 \cdot 256 = 4096$ vs $2^{128}$.
+- Square-and-multiply: extra multiply for 1-bits → timing (Kocher 1996) and SPA leak.
+- Cache: AES LUT index $\text{in} \oplus k$; hit/miss timing reveals key; can be remote / co-located.
+- Fix: constant-time code (no secret-dependent branches or memory addresses).
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-03", "side-channels-04", "side-channels-20", "side-channels-21"]} />
+
+## Power consumption as a side channel
+
+### Why CMOS chips leak
+
+Almost all digital chips use **CMOS** (Complementary Metal-Oxide-Semiconductor) logic. A CMOS gate output
+drives a small **load capacitance**. When the output switches $0 \to 1$, the capacitor is charged from
+the supply; when it switches $1 \to 0$, it is discharged to ground. When the output does not change,
+almost no current flows. CMOS circuits have several kinds of leakage, but the one relevant for SCA is this
+**dynamic power consumption** (charging/discharging of the load capacitance).
+
+<Formula title="Dynamic power consumption of CMOS">
+
+$$ P_{dyn} = C \cdot V_{DD}^2 \cdot P_{0\to 1} \cdot f $$
+
+- $C$ – (load) capacitance of the transistors,
+- $V_{DD}$ – supply voltage,
+- $f$ – clock frequency,
+- $P_{0\to1}$ – probability of a $0 \to 1$ transition.
+
+$C$, $V_{DD}$ and $f$ are fixed for a device; $P_{0\to1}$ depends on **which bits flip**, i.e. on the
+**data and instructions** being processed. That is the whole basis of power analysis.
+
+</Formula>
+
+<Definition term="Power analysis attack">
+
+An attack exploiting the fact that the **dynamic power consumption depends on the data and instructions
+being processed**. The attacker records the device's instantaneous power (a **power trace**) during a
+cryptographic operation and relates it to secret intermediate values.
+
+</Definition>
+
+### Leakage models: Hamming weight and distance
+
+To exploit power traces, the attacker needs a **leakage model** – a function that predicts how much power
+a given intermediate value causes. Starting point: **count transitions**.
+
+<Definition term="Hamming weight (HW)">
+
+The number of 1-bits in a value. $HW(\texttt{0x3A}) = HW(00111010_2) = 4$.
+
+</Definition>
+
+<Definition term="Hamming distance (HD)">
+
+The number of bit positions in which two values differ, i.e. the number of bit flips when one value is
+overwritten by the other: $HD(v_0, v_1) = HW(v_0 \oplus v_1)$.
+
+</Definition>
+
+**Example 1 – hardware (register update).** A register $R$ stores the state of an AES round circuit. Each
+clock cycle its value $v_0$ is overwritten with the next round result $v_1$. The power consumed by this
+transition is related to the number of flipped bits:
+
+$$ \text{leakage} \sim HD(v_0, v_1) = HW(v_0 \oplus v_1) $$
+
+This **Hamming distance model** is the common model for **hardware implementations (FPGA, ASIC)**, where
+registers hold consecutive states.
+
+**Example 2 – software (bus transfer).** On a microcontroller, `mov rB, rA` moves value $v_0$ from register
+A to register B via the CPU over the **bus**. The bus is typically **precharged** to a fixed value
+(all zeros or all ones) before each transfer. With a precharge of all zeros:
+
+$$ \text{leakage} \sim HD(\text{busInitialValue}, v_0) = HW(v_0 \oplus 0) = HW(v_0) $$
+
+This **Hamming weight model** is the common model for **software implementations (AVR, ARM)**.
+
+<Compare title="Hamming weight vs Hamming distance model" left="Hamming weight (HW)" right="Hamming distance (HD)" rows={[
+  ["Predicts leakage as", "$HW(v)$ – number of ones in the value", "$HW(v_0 \\oplus v_1)$ – number of bit flips"],
+  ["Physical reason", "Precharged bus: transition from known constant to $v$", "Register overwritten: transition from $v_0$ to $v_1$"],
+  ["Needs to know", "Only the processed value", "Both the old and the new value"],
+  ["Typical target", "Software on microcontrollers (AVR, ARM)", "Hardware (FPGA, ASIC) round registers"],
+  ["Relation", "Special case of HD with a constant (zero) reference", "General model"],
+]} />
+
+<Callout type="example" title="Worked example">
+
+$v_0 = \texttt{0x12} = 00010010_2$, $v_1 = \texttt{0x34} = 00110100_2$.
+$v_0 \oplus v_1 = 00100110_2 = \texttt{0x26}$, so $HD(v_0, v_1) = 3$.
+Under the HW model, writing $v_1$ to a zero-precharged bus would leak $HW(\texttt{0x34}) = 3$ as well;
+writing $\texttt{0xFF}$ would leak 8, writing $\texttt{0x00}$ would leak 0.
+
+</Callout>
+
+### Measurement setup
+
+Power measurement usually requires **physical proximity** and some custom equipment: a small
+**(shunt) resistor** in the device's supply line (the voltage drop across it is proportional to the
+current drawn) and an **oscilloscope** to digitise it.
+
+```mermaid
+sequenceDiagram
+  participant PC
+  participant S as Oscilloscope
+  participant D as Crypto device
+  PC->>S: Init (arm acquisition)
+  PC->>D: Input (plaintext)
+  D->>S: Trigger (operation starts)
+  S->>PC: Measurement (power trace)
+```
+
+The PC arms the scope, sends an input to the device, the device raises a **trigger** signal when the
+crypto operation starts (so all traces are aligned in time), and the scope returns the trace. Repeating
+this many times yields a set of (input, trace) pairs.
+
+The lecture shows real setups from the lab: a **DPA setup with an ARM Cortex-M4** board, a **TEMPEST**
+setup measuring EM emanation of a phone, a **SAKURA-G FPGA board** designed for SCA research, and a
+**fault-attack (FA) setup** with a *VC Glitcher* (voltage/clock glitch generator), an **EM-FI transient
+probe** (electromagnetic fault injection), a Picoscope oscilloscope, a current probe and an **XY-table**
+to position the probe over the chip. The "overcomplicated" setup labels: oscilloscope, laptop
+(acquisition + analysis), amplifier, low-pass analog filter, EM probe, FTDI cable (communication), trigger
+line, batteries and power isolators (clean, noise-free supply), communication isolator, target.
+
+### Analysis capabilities
+
+The lecture lists the family of power-analysis techniques, from simplest to most advanced:
+
+- **Simple Power Analysis (SPA)** – one or a few traces; visual inspection or simple signal processing.
+- **Differential attacks (DPA)** – many traces; statistics and signal processing.
+- **Higher-order attacks** – univariate (one point in time per trace) vs **multivariate** (combine several
+  points, needed against masking).
+- **Profiled attacks** (template attacks) – first characterise an identical device you control, then
+  attack the target with very few traces.
+- **Combining two or more side channels** (e.g. power + EM).
+- **Combining SCA with theoretical cryptanalysis** (e.g. partial nonce leak + lattice attack, as in
+  Minerva/TPM-FAIL).
+
+<KeyPoints>
+
+- CMOS dynamic power $P_{dyn} = C V_{DD}^2 P_{0\to1} f$; $P_{0\to1}$ depends on processed data.
+- HD model $HW(v_0 \oplus v_1)$: hardware (FPGA/ASIC) register updates.
+- HW model $HW(v)$: software on microcontrollers (precharged bus).
+- Setup: shunt resistor + oscilloscope + trigger + PC; physical proximity needed.
+- Techniques: SPA, DPA, higher-order, profiled (template), multi-channel, SCA + cryptanalysis.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-05", "side-channels-06", "side-channels-23", "side-channels-26"]} />
+
+## Simple Power Analysis (SPA)
+
+<Definition term="Simple Power Analysis (SPA)">
+
+Power analysis based on **one or a few traces**, interpreted by visual inspection or simple signal
+processing. It exploits mainly **instruction-dependent** (and data-independent) properties: *which
+operations* are executed and *in which order*.
+
+</Definition>
+
+What SPA can reveal:
+
+- **Symmetric crypto:** the **number of rounds** (hence the key length, e.g. AES-128 has 10 rounds,
+  AES-256 has 14), **memory accesses** (usually higher power consumption), the overall structure of the
+  implementation.
+- **Asymmetric crypto:** the **key itself** if badly implemented (RSA/ECC with key-dependent operation
+  sequence), the **key length**, implementation details such as **RSA with or without CRT**.
+
+**SPA example 1** in the lecture shows a single trace with a clearly repeating pattern; red lines mark the
+start of each repetition. An attacker reads off the repeated structure (e.g. rounds) directly.
+
+### SPA on square-and-multiply
+
+In square-and-multiply, a 1-bit causes **S** (square) followed by **M** (multiply); a 0-bit causes only
+**S**. If squarings and multiplications look different in the trace (or simply because an "S M" pair is
+longer than "S"), the attacker reads the exponent **directly from one trace**:
+
+- every **S** starts a new bit,
+- **S followed by M** → bit 1,
+- **S followed by S** (no M) → bit 0.
+
+For example the operation sequence `SM SM S S SM` gives bits `1 1 0 0 1`, i.e. $e = 11001_2 = 25$.
+**SPA example 2** in the lecture shows exactly this: an RSA exponentiation trace with the operations marked
+and the key bits annotated above them.
+
+<PowerTraceDemo />
+
+<Callout type="exam" title="Why can SPA read an RSA key from one trace?">
+
+Because the **sequence of operations depends on the secret exponent bits** (the `if (bit == 1)` branch
+adds a multiplication). Countermeasures make the operation sequence independent of the key: **Montgomery
+ladder** or **square-and-multiply-always** (a dummy multiply for 0-bits), implemented without
+secret-dependent branches or memory accesses.
+
+</Callout>
+
+### Countermeasures: regular exponentiation
+
+<Definition term="Montgomery ladder">
+
+An exponentiation algorithm that performs **exactly one multiplication and one squaring for every bit**,
+whatever its value, keeping two registers with the invariant $R_1 = R_0 \cdot x$:
+
+```text
+R0 = 1; R1 = x
+for j = l-1 down to 0
+  if bit j of e == 0:  R1 = R0*R1;  R0 = R0^2
+  else:                R0 = R0*R1;  R1 = R1^2
+return R0
+```
+
+The operation sequence is the same for all keys, so SPA sees no difference. Both results are actually
+used, so – unlike dummy operations – there is no useless operation a fault could reveal. The branch must
+still be implemented as a constant-time conditional swap; otherwise cache or branch timing leaks
+(**LadderLeak** exploited exactly such implementation details).
+
+</Definition>
+
+<Definition term="Square-and-multiply-always">
+
+Square-and-multiply in which a multiplication is performed for every bit; for 0-bits the result is
+discarded (**dummy operation**). The trace becomes regular (`SM SM SM ...`), defeating SPA. Weakness: an
+attacker who injects a fault into a multiplication learns whether it was a dummy (result unaffected ⇒ bit
+0) – a *safe-error* fault attack.
+
+</Definition>
+
+<KeyPoints>
+
+- SPA = few traces, reads the **sequence of operations** (rounds, memory accesses, key-dependent branches).
+- Square-and-multiply: S = new bit, SM = 1, S alone = 0 → exponent from one trace.
+- SPA can also reveal key length and whether RSA uses CRT.
+- Fix: regular algorithms (Montgomery ladder, always-multiply) without secret-dependent branches.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-07", "side-channels-08", "side-channels-24", "side-channels-17"]} />
+
+## Differential Power Analysis (DPA)
+
+SPA fails when the operation sequence does not depend on the key (as in AES: every key executes the same
+instructions). The key only influences the **data values**, and their effect on power is tiny compared to
+noise. **DPA** (Kocher, Jaffe, Jun, CRYPTO 1999) solves this with **statistics over many traces**: noise
+averages out, while the small data-dependent signal remains.
+
+<Definition term="Differential Power Analysis (DPA)">
+
+A statistical power-analysis attack using **many traces** with **known varying inputs** and a **fixed
+key**. For every guess of a small part of the key, the attacker predicts an intermediate value, and uses a
+statistical distinguisher to test which guess is consistent with the measured traces.
+
+</Definition>
+
+<Definition term="DPA assumption (sensitive variable)">
+
+The attack is possible if there exists a **sensitive variable** that depends on **something we know**
+(the message/plaintext or ciphertext) and **something we want to learn** (a part of the key) that is
+**small enough for exhaustive search** (e.g. one key byte: 256 guesses). Typical choice in AES:
+$\text{Sbox}(\text{in} \oplus k)$ for one byte.
+
+</Definition>
+
+### The five DPA steps
+
+1. **Choose the sensitive variable** (e.g. the first-round S-box output of one byte).
+2. **Collect measurements** – power traces with the known plaintexts/ciphertexts; enumerate **sub-key
+   guesses**.
+3. **Predict (hypothetical) intermediate values** for every trace and every key guess.
+4. **Decide on the leakage model** (a single bit, HW, HD, …).
+5. **Recover the key by statistical means**, using a **partition** method (e.g. difference of means) or a
+   **comparison** method (e.g. correlation) as the **side-channel distinguisher**.
+
+### Classical 1-bit DPA with difference of means
+
+The original DPA on AES (in the lecture's figure, after Kocher et al.) targets **one bit** – the least
+significant bit (LSB) of the first-round S-box output for one byte.
+
+```mermaid
+flowchart TD
+  A["Obtain n traces, e.g. 1000: plaintext x_i, trace p_i(t)"] --> B["For each key guess k_j in 0..255"]
+  B --> C["Compute LSB of Sbox(x_i XOR k_j) for every trace"]
+  C --> D["Group LSB = 0: compute Mean0(t)"]
+  C --> E["Group LSB = 1: compute Mean1(t)"]
+  D --> F["Difference Mean0(t) - Mean1(t)"]
+  E --> F
+  F --> G["Guess with the maximum difference = best key guess"]
+```
+
+**Why it works.** For the **correct** key guess the partition is "real": all traces in group 1 really did
+process a 1 in that bit at the moment the S-box output was handled, so their average power at that time
+instant is slightly higher (or lower) than group 0's – a visible **peak** in the difference of means. For
+a **wrong** guess the S-box makes the predicted bit essentially uncorrelated with the real one, so the
+groups are random mixtures and the difference of means is close to **zero** everywhere.
+
+The work is roughly *1000 measurements × time window $t$ × 256 key guesses* per key byte. Repeating for
+all 16 bytes recovers the full AES-128 key – **divide and conquer**.
+
+<Callout type="note" title="Notation in the slide">
+
+The DPA figure writes $\text{SBox}(x_i \otimes k_j)$; in AES the key is added by **XOR**, so read it as
+$\text{SBox}(x_i \oplus k_j)$ (consistent with the CPA slides).
+
+</Callout>
+
+<Compare title="SPA vs DPA" left="SPA" right="DPA" rows={[
+  ["Number of traces", "One or a few", "Many (hundreds to millions)"],
+  ["Analysis", "Visual inspection / simple processing", "Statistics (difference of means, correlation)"],
+  ["Exploits", "Operation sequence (instruction-dependent)", "Small **data-dependent** power differences"],
+  ["Needs leakage model / key hypotheses", "No", "Yes – predicted intermediate values for each sub-key guess"],
+  ["Typical target", "RSA/ECC with key-dependent branches; round count", "AES/DES with constant operation sequence"],
+  ["Defeated by", "Regular algorithms (Montgomery ladder)", "Masking, hiding (noise, shuffling)"],
+]} />
+
+<Callout type="history" title="Power analysis in the real world (literature from the slides)">
+
+- Kocher, Jaffe, Jun – *Differential Power Analysis*, CRYPTO 1999.
+- Eisenbarth et al. – complete break of the **KeeLoq** code-hopping scheme (car/garage remotes) by power analysis, CRYPTO 2008.
+- Mangard, Oswald, Popp – *Power Analysis Attacks* (book), Springer 2006.
+- Kasper et al. – *All You Can Eat or Breaking a Real-World Contactless Payment System*, FC 2010.
+- Balasch et al. – power analysis of **Atmel CryptoMemory**, recovering keys from secure EEPROMs, CT-RSA 2012.
+- Samwel et al. – *Breaking Ed25519 in WolfSSL*, CT-RSA 2018.
+
+Power attacks are **very powerful but require contact with the target**, and countermeasures are needed on
+**several layers**: algorithm, implementation and transistor (circuit) level.
+
+</Callout>
+
+<KeyPoints>
+
+- DPA: many traces, fixed key, known varying inputs, statistics.
+- Assumption: sensitive variable = f(known data, small key part), e.g. $\text{Sbox}(\text{in} \oplus k)$, 256 guesses.
+- Five steps: sensitive variable → measure → predict → leakage model → distinguisher (partition or comparison).
+- DoM: split traces by predicted bit; correct guess → peak; wrong guess → ≈ 0.
+- Divide and conquer: $16 \cdot 256$ guesses instead of $2^{128}$.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-09", "side-channels-10", "side-channels-22"]} />
+
+## Correlation Power Analysis (CPA)
+
+**CPA** (Brier, Clavier, Olivier, CHES 2004) is DPA with a better distinguisher: instead of splitting
+traces by one predicted bit, it uses a **leakage model of the whole intermediate value** (e.g. its Hamming
+weight) and measures **Pearson correlation** between predicted and measured power. Using all 8 bits rather
+than one makes it need far fewer traces.
+
+The principle (lecture diagram): the same **input** goes to the **real device** (with the real key),
+producing the real side-channel output, and to a **model of the side channel** (with a key hypothesis),
+producing a hypothetical output. A **statistical analysis** compares them; if the hypothesis is wrong, try
+the next one.
+
+```mermaid
+flowchart LR
+  I[Input] --> R["Real device (real key)"]
+  I --> M["Leakage model (key hypothesis)"]
+  R --> RO[Real power traces]
+  M --> HO[Hypothetical power]
+  RO --> S["Statistical analysis (correlation)"]
+  HO --> S
+  S --> Q{"Hypothesis correct?"}
+  Q -- "no: next guess" --> M
+```
+
+Correlation can be **positive** (both grow together), **negative** (one grows as the other falls) or
+**absent** (scatter cloud) – the lecture's three scatter plots. CPA looks for the key guess with the
+largest absolute correlation.
+
+### Step 1: intermediate value and model
+
+Target: a software AES on an 8-bit AVR microcontroller.
+
+- Choose an **intermediate value** $v$ that is a **function of the input and the key**: $v = f(\text{in}, k)$.
+- Common choice: the first-round **S-box output** $v = y = \text{Sbox}(\text{in} \oplus k)$.
+- Throughout the attack **the key $k$ must remain constant** and **the input must be random** (varying).
+
+Why the S-box output and not $\text{in} \oplus k$? Because the S-box is highly non-linear: for a wrong key
+guess its predicted output is almost unrelated to the real one, so wrong guesses produce clearly lower
+correlation.
+
+### Step 2: measure
+
+Generate $n$ random 8-bit inputs (typically **thousands to millions**), stored as
+$\mathbf{in} = [in_1, in_2, \dots, in_n]^\top$. For each $in_j$ record a trace of $m$ samples
+$\mathbf{t}_j = [t_j^1, \dots, t_j^m]^\top$. The result is the **measurement matrix** of size
+$n \times m$ (inputs × samples). The traces come from the device and therefore depend on the unknown key
+stored inside it, $k_{dev}$.
+
+### Step 3: predict intermediate values
+
+In the device, $y = \text{Sbox}(\text{in} \oplus k_{dev})$ with $k_{dev}$ unknown. But for each input we can
+compute $y$ for **all 256 possible keys**:
+
+```text
+ForAll in in inputs
+  ForAll k in {0, 1, ..., 255}
+    y(in, k) = Sbox(in XOR k)
+```
+
+This is the **value-prediction matrix** of size $n \times 256$ (inputs × key guesses). **Exactly one of
+its columns is the correct one** (the column $k = k_{dev}$). This is the **divide-and-conquer** strategy:
+each key byte is attacked independently.
+
+### Step 4: leakage model
+
+Map each hypothetical value to **hypothetical power**, giving the **power-prediction matrix** (also
+$n \times 256$): typically $HW(\text{Sbox}(in_j \oplus k))$. HW is the common choice for software, but other
+models (HD, single bit, …) may fit other devices better.
+
+### Step 5: comparison by correlation
+
+For every column of the measurement matrix (each time sample) and every column of the power-prediction
+matrix (each key guess), compute the Pearson correlation. The result is a $256 \times m$ table. **The
+highest correlation value reveals the key** (and the time instant where the S-box output is processed).
+
+<Formula title="Pearson correlation used in CPA">
+
+$$
+\rho_k\big(L, HW(V_g)\big) = \frac{\operatorname{cov}\big[L, HW(V_g)\big]}{\sqrt{\operatorname{Var}[L] \cdot \operatorname{Var}\big[HW(V_g)\big]}}
+$$
+
+- $L$ – measured leakage (power at one time sample, across all $n$ traces),
+- $V_g$ – intermediate values computed under key guess $K_g$, $HW(V_g)$ the modelled power,
+- $\rho \in [-1, 1]$: $\pm 1$ perfect linear relation, $0$ none.
+
+Key guess $= \arg\max_g \max_t |\rho_g(t)|$.
+
+</Formula>
+
+The lecture's final plot shows the maximum correlation (over time) for each of the 256 key hypotheses:
+wrong guesses stay around 0.2–0.4, while **one hypothesis stands out with a peak of about 0.8** – the
+correct key byte.
+
+<Callout type="example" title="Sizes for one key byte">
+
+$n = 1000$ traces with $m = 5000$ samples: measurement matrix $1000 \times 5000$; value- and
+power-prediction matrices $1000 \times 256$; correlation results $256 \times 5000 = 1\,280\,000$
+coefficients. Repeat for each of the 16 key bytes: $16 \cdot 256 = 4096$ key hypotheses in total for
+AES-128 instead of $2^{128}$.
+
+</Callout>
+
+<Compare title="DPA (difference of means) vs CPA" left="Classical DPA (DoM)" right="CPA" rows={[
+  ["Leakage model", "One predicted bit (e.g. LSB of S-box output)", "Whole value, e.g. $HW$ or $HD$"],
+  ["Distinguisher", "Partition: Mean0 − Mean1", "Comparison: Pearson correlation"],
+  ["Uses", "1 bit of information per prediction", "All 8 bits → stronger signal"],
+  ["Traces needed", "More", "Fewer"],
+  ["Origin", "Kocher, Jaffe, Jun 1999", "Brier, Clavier, Olivier 2004"],
+]} />
+
+<Callout type="exam" title="What are the assumptions of DPA/CPA? (the lecture's own question)">
+
+1. A **sensitive intermediate value** depends on **known data** (plaintext or ciphertext) and a **small
+   part of the key** (enumerable, e.g. 8 bits).
+2. The **key is constant** over all traces, while **inputs vary** (random).
+3. The power consumption depends on that value according to a (roughly) known **leakage model**
+   (HW/HD) – the model must be correct up to a linear relation for correlation to work.
+4. Traces are **aligned** in time (trigger) and there are enough of them to beat the noise.
+
+</Callout>
+
+<KeyPoints>
+
+- CPA = DPA with HW/HD model + Pearson correlation (Brier et al., CHES 2004).
+- Requirements: $v = f(\text{in}, k)$, fixed key, random inputs, known inputs.
+- Matrices: measurement $n \times m$, value prediction $n \times 256$, power prediction $n \times 256$, result $256 \times m$.
+- Highest correlation → correct key byte; repeat per byte (divide and conquer).
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-11", "side-channels-12", "side-channels-25"]} />
+
+## Electromagnetic and other channels
+
+### EM side channel
+
+Measuring power on a complex system is messy: **systems-on-chip (SoCs)** with many peripherals mix all
+their currents in one supply line, and some countermeasures try to **flatten the power signal**. An
+**electromagnetic (EM) probe** placed near the chip picks up the fields created by the same switching
+currents, often with **fewer board modifications** (no need to cut the supply line and insert a
+resistor). **Smaller probes** focus on interesting locations of the chip and ignore interference from
+unrelated components – EM adds **spatial (location) information** that a single power line cannot give.
+
+To go further:
+
+- a **micrometer-sized antenna** (micro-probe) improves the spatial resolution,
+- **decapsulating** the chip with chemicals removes the package so the probe gets closer to the die and
+  more leakage can be exploited (a semi-invasive step).
+
+The lecture shows a decapsulated ARM processor under a microscope next to an **EM emission heat-map** of
+the same chip: the attacker scans the probe over the die (XY-table) and looks for spots that leak most.
+
+<Definition term="Electromagnetic analysis (EMA)">
+
+Side-channel analysis using the electromagnetic emanation of a device, measured by a probe. The same
+SPA/DPA/CPA methods apply to EM traces. EM works both at **high proximity** (probe on the chip) and at a
+**distance** (TEMPEST-like attacks).
+
+</Definition>
+
+<Definition term="TEMPEST">
+
+Eavesdropping on compromising electromagnetic emanations of devices from a distance, e.g. reconstructing
+screen content or keystrokes. TEMPEST-like attacks target private data and authentication data such as
+PIN codes, not only cryptographic keys.
+
+</Definition>
+
+EM is the **main side channel for SoCs, FPGAs and contactless cards**, because of their complexity (power
+measurement is noisy/impractical) and their communication method (a contactless card is powered through
+its antenna, so there is no supply pin to tap). Literature: Gandolfi et al., *Electromagnetic Analysis:
+Concrete Results* (CHES); Andrikos et al., *Location, location, location* (ASIACRYPT 2019) on
+location-based leakage.
+
+<Compare title="Power analysis vs EM analysis" left="Power" right="EM" rows={[
+  ["Measured quantity", "Current in the supply line (shunt resistor, current probe)", "Magnetic/electric field near the chip (EM probe)"],
+  ["Board modification", "Usually needed (insert resistor)", "Little or none"],
+  ["Spatial information", "None – sum of the whole chip", "Yes – probe position selects a region of the die"],
+  ["Distance", "Contact", "Near-field to some distance (TEMPEST)"],
+  ["Best for", "Simple microcontrollers, smart cards with contacts", "SoCs, FPGAs, contactless cards"],
+]} />
+
+### Exotic side channels
+
+**Optical (photonic) emission.** When transistors switch, they emit a few photons. Accessing SRAM cells
+on the chip emits photons detectable by a high-resolution camera (on a decapsulated chip, from the
+back side). Visual inspection reveals **which memory location** was accessed. For an AES lookup table,
+the location maps directly to $\text{Sbox}(\text{in} \oplus \text{key})$, i.e. to the index
+$\text{in} \oplus \text{key}$. Since $\text{in}$ is known, the location reveals the key: $k = \text{index} \oplus \text{in}$.
+(Schlösser et al., *Simple Photonic Emission Analysis of AES*, CHES 2012. The lecture image shows the
+SRAM emission with the accessed address `0x238` decoded.)
+
+**Acoustic** emission (sound from capacitors/coils) and **thermal** (heat, cf. the snow example) are
+further physical channels, usually with very low bandwidth.
+
+**Out-of-order and speculative execution** (microarchitectural side channels):
+
+- **Meltdown** – out-of-order execution made the CPU transiently access **kernel addresses** from user
+  code; the data left traces in the cache, read out by a cache-timing attack.
+- **Spectre** – speculative execution of **mispredicted branches** ("taking all possible branches") makes
+  the CPU transiently run code paths that access secrets, again leaking via the cache.
+- **Foreshadow** – a Meltdown variant against **Intel SGX** enclaves.
+- More recent: **RIDL, ZombieLoad**, … (leaks from internal CPU buffers).
+
+These are **software-only, remote-capable** attacks: they need no physical access, only code running on
+the same CPU.
+
+<KeyPoints>
+
+- EM: probe instead of resistor; less modification, spatial resolution, works through flattened power.
+- Micro-probe + decapsulation (chemicals) → more leakage; EM heat-map to locate leaky spots.
+- EM = main channel for SoCs, FPGAs, contactless cards; TEMPEST = from a distance.
+- Optical emission: photons from SRAM reveal accessed LUT address → $k = \text{addr} \oplus \text{in}$.
+- Meltdown/Spectre/Foreshadow/RIDL/ZombieLoad: microarchitectural leaks via cache timing, no physical access.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-13", "side-channels-14", "side-channels-15"]} />
+
+## Fault injection attacks
+
+The lecture lists fault injection (in particular **Differential Fault Analysis**) as the next topic beyond
+passive SCA, and its lab setup includes a voltage/clock glitcher and an EM-FI probe. Here is the core you
+need.
+
+<Definition term="Fault injection attack">
+
+An **active** physical attack: the attacker disturbs the device during computation so that it makes an
+error, then exploits the **faulty output** or the **changed control flow**. Injection methods: **voltage
+glitches** (short dips/spikes on the supply), **clock glitches** (a too-short clock cycle), **EM fault
+injection** (a strong EM pulse from a probe over the chip), **laser/optical** pulses on a decapsulated
+chip, temperature extremes. Effects: **instruction skip**, corrupted register/memory bits, wrong branch.
+
+</Definition>
+
+Two ways to exploit faults:
+
+- **Control-flow faults** – skip a security check. Example: glitch the `if (pin_ok)` branch so that a
+  wrong PIN is accepted (hardware wallets with a plain microcontroller were broken like this; see the
+  smart-card chapter).
+- **Differential Fault Analysis (DFA)** – compare correct and faulty outputs of a cryptographic
+  computation with the same input; the difference leaks key information (e.g. a single-byte fault injected
+  in a late AES round lets the attacker solve for last-round key bytes from a few faulty ciphertexts).
+
+### Bellcore attack on RSA-CRT
+
+The most famous fault attack (Boneh, DeMillo, Lipton – Bellcore, 1997) needs **one** faulty RSA
+signature.
+
+**RSA-CRT recap.** With $N = pq$, signing $s = m^d \bmod N$ is done (about 4× faster) by computing
+separately
+
+$$ s_p = m^{d \bmod (p-1)} \bmod p, \qquad s_q = m^{d \bmod (q-1)} \bmod q, $$
+
+and combining $s_p, s_q$ into $s \bmod N$ by the Chinese Remainder Theorem.
+
+**The fault.** A glitch corrupts the computation of $s_p$ only (gives $s_p' \neq s_p$), while $s_q$ is
+correct. The device outputs the combined faulty signature $s'$. Then
+
+$$ s' \equiv s \pmod q \quad\text{but}\quad s' \not\equiv s \pmod p. $$
+
+<Formula title="Bellcore fault attack: factoring N">
+
+With a correct signature $s$ and a faulty one $s'$ on the same message:
+
+$$ \gcd(s - s',\, N) = q $$
+
+because $q \mid s - s'$ but $p \nmid s - s'$.
+
+With only the faulty signature and the known (deterministically padded) message $m$ (Lenstra's variant):
+
+$$ \gcd\big((s')^e - m \bmod N,\; N\big) = q $$
+
+because $(s')^e \equiv m \pmod q$ (the $q$-half is correct) but $(s')^e \not\equiv m \pmod p$. Then
+$p = N / q$ and the private key $d = e^{-1} \bmod (p-1)(q-1)$ follows.
+
+</Formula>
+
+```mermaid
+flowchart LR
+  A["Sign m with RSA-CRT"] --> B["Glitch during s_p"]
+  B --> C["Faulty s' (correct mod q, wrong mod p)"]
+  C --> D["gcd(s'^e - m, N) = q"]
+  D --> E["p = N / q, compute d"]
+```
+
+<Callout type="exam" title="Fault countermeasures (redundancy)">
+
+- **Verify before output**: check $s^e \equiv m \pmod N$ (cheap, $e$ is small) and release nothing if the
+  check fails – stops Bellcore.
+- **Compute twice** (or compute and invert, e.g. decrypt after encrypt) and compare.
+- **Redundant / double-checked control flow** for security checks (check PIN twice, use non-trivial
+  constants for `true`/`false`, verify loop counters).
+- **Sensors**: voltage, clock-frequency, light and temperature detectors; active metal **shield**
+  layers against probing – standard in smart cards and secure elements.
+
+</Callout>
+
+<Compare title="Side-channel analysis vs fault injection" left="Side-channel (passive)" right="Fault injection (active)" rows={[
+  ["Attacker action", "Observes leakage", "Induces errors"],
+  ["Outputs", "Correct", "Faulty (or skipped checks)"],
+  ["Data needed", "Many traces (DPA/CPA) or one (SPA)", "Often one or a few faulty results"],
+  ["Classic example", "CPA on AES S-box output", "Bellcore attack on RSA-CRT"],
+  ["Countermeasures", "Constant time, masking, hiding, blinding", "Redundancy, verify-before-output, sensors"],
+]} />
+
+<KeyPoints>
+
+- Fault injection = active attack: voltage/clock glitch, EM-FI, laser.
+- Uses: skip checks (PIN bypass) or DFA (compare correct vs faulty outputs).
+- Bellcore: fault in one CRT half → $\gcd(s'^e - m, N)$ or $\gcd(s - s', N)$ = a prime factor.
+- Fix: verify signature before releasing; redundancy; sensors.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-18", "side-channels-27"]} />
+
+## Countermeasures
+
+Countermeasures are needed **on several layers** – algorithm, implementation (software) and transistor
+(hardware). They fall into two big families against power/EM analysis, plus specific techniques.
+
+### Hiding
+
+<Definition term="Hiding">
+
+Make the leakage **independent of (or less correlated with) the processed data** by changing **how and
+when** power is consumed, without changing the data itself. Two directions:
+
+- **in amplitude**: reduce the signal or add noise – dual-rail / precharge logic (each bit is carried with
+  its complement so every operation flips the same number of wires), noise generators, filtering,
+  balanced power consumption;
+- **in time**: make the moment of the sensitive operation unpredictable – **random delays / dummy
+  operations**, unstable clock, and **shuffling** (process the 16 AES S-box lookups in a random order each
+  run).
+
+</Definition>
+
+Hiding increases the **number of traces needed** (lower signal-to-noise ratio, misalignment) but does not
+remove the dependency in principle – a determined attacker with more traces, alignment or filtering can
+still succeed.
+
+### Masking
+
+<Definition term="Masking">
+
+Randomise the **intermediate values** themselves: every sensitive value $v$ is split into random
+**shares**, e.g. Boolean masking $v_m = v \oplus r$ with a fresh random mask $r$ each execution. The
+computation runs on $v_m$ and $r$, never on $v$ directly. Since $r$ is uniformly random, each single
+intermediate value (and hence each single leakage point) is **independent of the key**, so first-order
+DPA/CPA fails. Non-linear operations (S-box) need special handling (e.g. a recomputed masked S-box table).
+
+</Definition>
+
+<Callout type="note" title="Higher-order attacks">
+
+A first-order-masked value still leaks if the attacker **combines two points** of the trace – the one where
+the mask $r$ is handled and the one where $v \oplus r$ is handled (e.g. multiply the centred samples). This
+is a **second-order (multivariate) attack**: it needs more traces and knowledge of where both points are.
+Protection: **higher-order masking** with $d+1$ shares resists $d$-th order attacks. This is why the lecture
+distinguishes univariate and multivariate attacks.
+
+</Callout>
+
+<Compare title="Masking vs hiding" left="Masking" right="Hiding" rows={[
+  ["Idea", "Randomise the **data** (intermediate values split into random shares)", "Randomise/flatten the **leakage** (amplitude or time)"],
+  ["Examples", "Boolean masking $v \\oplus r$, multiplicative masking, RSA blinding", "Noise, dual-rail logic, random delays, shuffling"],
+  ["Effect on first-order DPA", "Provably removes dependence of single points (if implemented right)", "Lowers SNR / misaligns traces → more traces needed"],
+  ["Attack still possible via", "Higher-order (multivariate) attacks", "More traces, alignment, filtering, averaging"],
+  ["Cost", "Fresh randomness, more complex S-box computation", "Hardware area/power, slower execution"],
+]} />
+
+### Blinding for RSA and ECC
+
+<Definition term="Blinding">
+
+Masking for public-key operations: randomise the **input (message)** or the **exponent/scalar** before
+the secret operation, so the processed values differ every time and cannot be predicted by the attacker.
+
+- **Message (base) blinding** in RSA: pick random $r$, compute $s' = (m \cdot r^e)^d = m^d \cdot r \bmod N$,
+  then unblind $s = s' \cdot r^{-1} \bmod N$. The attacker no longer knows the value being exponentiated →
+  defeats DPA/CPA and Kocher-style timing attacks that rely on known inputs.
+- **Exponent blinding**: use $d' = d + k\,\varphi(N)$ with random $k$; since $m^{\varphi(N)} \equiv 1$, the
+  result is the same, but the exponent bits differ in every run → combining many traces does not help.
+- **Scalar blinding** for ECC: $k' = k + j \cdot n$ with $n$ the group order.
+
+</Definition>
+
+### Overview
+
+| Attack | Typical countermeasure |
+|---|---|
+| Timing (branches, early exit) | **Constant-time** code, no secret-dependent branches |
+| Cache timing | No secret-dependent memory access (bitslicing, AES-NI) |
+| SPA on exponentiation | **Montgomery ladder**, square-and-multiply-always (regular sequence) |
+| DPA/CPA on symmetric | **Masking** (+ higher-order), **hiding** (noise, shuffling, random delays, dual-rail) |
+| DPA/timing on RSA/ECC | **Message/exponent/scalar blinding** |
+| EM | Same as power + shielding; EM micro-probing harder with metal layers |
+| Fault injection | **Redundancy** (compute twice, verify signature before output), sensors, double-checked branches |
+| Invasive probing | Shields, sensors, bus encryption, tamper response (erase keys) |
+
+<KeyPoints>
+
+- Hiding = change *how/when* leakage occurs (noise, dual-rail, delays, shuffling) – more traces needed.
+- Masking = randomise *data* with shares $v \oplus r$; beaten only by higher-order attacks.
+- Blinding = masking for RSA/ECC (message $m r^e$, exponent $d + k\varphi(N)$).
+- Regular algorithms (Montgomery ladder) vs SPA; constant time vs timing/cache.
+- Faults: verify-before-output, redundancy, sensors. Defence must span algorithm, software and hardware.
+
+</KeyPoints>
+
+<Quiz ids={["side-channels-16", "side-channels-28", "side-channels-29"]} />
+
+## Beyond this lecture
+
+- **Profiled attacks** (template attacks): the attacker owns an identical device whose key they can set,
+  builds a statistical model (template) of leakage for each value, then matches the target's traces against
+  the templates – sometimes a single trace suffices. **SCA with deep learning (SCA-DL)** trains neural
+  networks as such models; they cope with misalignment and some hiding.
+- **Fault injection**, in particular differential fault analysis (above).
+- Courses at FI MU for more depth: **PB173/SCA**, **PV204** (Security technologies), **PA192**.
+
+The lecture's closing message: **DPA/CPA are the most powerful techniques against cryptographic
+implementations**; you should be able to state their assumptions. Side channels are why smart cards and
+secure elements (next chapter) contain dedicated countermeasures against timing, power and EM leakage and
+fault injection.
+
+## Exam cheat sheet
+
+**Basics**
+- Side channel = unintentional signal (time, power, EM, sound, light, heat) revealing internal computation.
+- Blackbox (P/C pairs, classical cryptanalysis) vs greybox (P/C + leakage). Blackbox-secure ≠ greybox-secure. SCA attacks the **implementation**.
+- Passive (observe) vs active (faults). Non-invasive (no modification) / semi-invasive (decapsulation, no electrical contact: EM micro-probe, photon emission, laser FI) / invasive (micro-probing needles).
+- Examples: snow roof (heat → cannabis farm), cookies (hesitation = timing).
+- Incidents: ROCA 2017 (keygen flaw), Minerva 2019, TPM-FAIL 2019, LadderLeak 2020, Titan 2021, TPMScan 2024, EUCLEAK 2024.
+
+**Timing**
+- Cause: secret-dependent branches, early exit, cache hits/misses, variable-time instructions. Can be remote.
+- PIN `5902`: time grows with correct prefix: `[0,1,2,3]` < `[5,3,0,2]` < `[5,9,0,0]`.
+- Complexity: brute force $a^n$ vs timing $n \cdot a$. PIN: $10^4$ vs $40$. 16 bytes: $2^{128}$ vs $16 \cdot 256 = 4096$.
+- Square-and-multiply: extra multiply for 1-bits (Kocher, CRYPTO 1996).
+- Cache: AES LUT index $\text{in} \oplus k$; miss = slow, hit = fast (Page 2002, Bernstein 2005).
+- Fix: constant time (no secret-dependent branches / addresses); constant-time compare (`diff |= a[i]^b[i]`).
+
+**Power**
+- $P_{dyn} = C V_{DD}^2 P_{0\to1} f$ – data dependence through $P_{0\to1}$.
+- HD$(v_0,v_1) = HW(v_0 \oplus v_1)$: hardware (FPGA/ASIC) registers. HW$(v)$ = HD with precharged-zero bus: software (AVR/ARM).
+- Setup: PC → input → device; device → trigger → scope; scope → trace → PC. Shunt resistor + oscilloscope, physical proximity.
+- Analysis: SPA, DPA, higher-order (uni/multivariate), profiled/template, multi-channel, SCA + cryptanalysis.
+
+**SPA**: 1 or few traces, operation sequence. Symmetric: #rounds (key length), memory accesses. Asymmetric: key (bad RSA/ECC), key length, CRT or not. Square-and-multiply: S = new bit, SM = 1, S alone = 0. `SM SM S S SM` = 11001 = 25.
+
+**DPA** (Kocher, Jaffe, Jun 1999): many traces, fixed key, known random inputs. Assumption: sensitive variable = f(known data, small key part). Steps: choose variable → measure → predict → leakage model → distinguisher (partition/comparison). DoM: split by LSB of $\text{Sbox}(x_i \oplus k_j)$, Mean0 − Mean1, max = key; wrong guess ≈ 0. Work: 1000 traces × time window × 256 guesses per byte.
+
+**CPA** (Brier et al. 2004): $v = \text{Sbox}(\text{in} \oplus k)$, key constant, inputs random. Measurement $n \times m$; value prediction $n \times 256$; power prediction $HW(\cdot)$ $n \times 256$; correlation $256 \times m$; max $|\rho|$ = key byte (plot: correct ≈ 0.8, wrong ≈ 0.2–0.4).
+$$\rho = \frac{\operatorname{cov}[L, HW(V_g)]}{\sqrt{\operatorname{Var}[L]\operatorname{Var}[HW(V_g)]}}$$
+
+**EM & others**: EM probe = less modification, spatial resolution, beats flattened power; micro-probe + chemical decapsulation; heat-map. Main for SoCs, FPGAs, contactless cards; TEMPEST at distance. Optical emission: SRAM photons → LUT address → $k = \text{addr} \oplus \text{in}$ (CHES 2012). Meltdown (out-of-order, kernel memory), Spectre (speculation), Foreshadow (SGX), RIDL, ZombieLoad.
+
+**Faults**: voltage/clock glitch, EM-FI, laser. Skip checks or DFA. Bellcore RSA-CRT: fault in $s_p$ → $s' \equiv s \pmod q$, $\gcd(s - s', N) = q$ or $\gcd(s'^e - m, N) = q$. Fix: verify $s^e \equiv m$ before output, redundancy, sensors.
+
+**Countermeasures**
+| Threat | Defence |
+|---|---|
+| Timing / cache | Constant-time code, no secret-dependent addresses |
+| SPA | Montgomery ladder (1 S + 1 M per bit), always-multiply |
+| DPA/CPA | Masking $v \oplus r$ (fresh $r$), hiding (noise, dual-rail, random delays, shuffling) |
+| RSA/ECC DPA | Blinding: $m r^e$; $d + k\varphi(N)$; $k + jn$ |
+| Higher-order | Higher-order masking ($d+1$ shares vs order $d$) |
+| Faults | Verify before output, compute twice, sensors, shields |
+
+Masking randomises **data** (defeated by higher-order); hiding randomises/flattens **leakage** (defeated by more traces). Countermeasures needed at algorithm, implementation and transistor level.

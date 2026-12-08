@@ -1,0 +1,1536 @@
+A cryptographic algorithm protects a single message. Real systems need more than that: two parties who have never met must make sure they are talking to the right partner *right now*, and must end up with a fresh key that only the two of them know. That job is done by **cryptographic protocols**: short, precisely specified exchanges of messages. Protocols are where most practical failures happen. AES, RSA and SHA-2 can all be perfectly secure while the protocol that glues them together lets an attacker replay an old message, bounce a challenge back to its sender, or sit invisibly in the middle of a Diffie–Hellman exchange. This chapter covers what protocols must achieve (entity authentication, key establishment, freshness, forward secrecy, non-repudiation), the standard building blocks (ISO/IEC 9798-style challenge–response, key transport, key agreement, Kerberos, STS, EKE), the classic attacks on them, and how to fix each one. It follows the PV079 lectures 6 and 7 and the Handbook chapter *Authenticated Key Establishment*. In the exam you will typically get a short protocol and be asked which attack applies and how to fix it, so this chapter shows a concrete attack trace for every protocol.
+
+## Protocols and the attacker
+
+### What is a protocol
+
+<Definition term="Protocol">
+
+A multi-party algorithm, defined by a sequence of steps precisely specifying the actions required of two or more parties in order to achieve a specified objective (Handbook of Applied Cryptography definition, quoted on the slides).
+
+</Definition>
+
+A **security (cryptographic) protocol** is a protocol whose objectives are security goals. The lecture lists these typical goals:
+
+- **confidentiality** (secrecy) of exchanged data,
+- **authentication of origin** (data origin authentication: who created this message),
+- **entity authentication** (who is taking part in the protocol *right now*),
+- **integrity** (the data were not changed),
+- **key establishment** (the parties end up with a shared secret key),
+- **non-repudiation** (a party cannot later deny an action).
+
+A good protocol specification states the message sequence, the exact fields and their order, and what each party **checks** when a message arrives. The checks matter as much as the messages. Many attacks only work because a party "forgot" to check that a returned nonce is the one it sent, or that its own name is in the message.
+
+<Definition term="Protocol run">
+
+A specific execution instance of a protocol. One party can take part in many runs at the same time, with different partners or even with the same partner, and in different roles (initiator or responder).
+
+</Definition>
+
+### Notation used in this chapter
+
+The slides use the following notation. The exam uses it too, so learn to read it fluently.
+
+| Symbol | Meaning |
+|---|---|
+| $A \to B: m$ | $A$ sends message $m$ to $B$ |
+| $A \leftarrow B: m$ | $B$ sends $m$ to $A$ (the slides keep $A$ on the left) |
+| $E_K(x)$ | symmetric encryption of $x$ under key $K$ |
+| $\mathrm{MAC}_K(x)$, $h_K(x)$ | message authentication code (keyed hash) of $x$ under $K$ |
+| $P_X(x)$ or $E_X(x)$ | public-key encryption of $x$ for $X$ (with $X$'s public key) |
+| $S_X(x)$ | $X$'s digital signature on $x$ |
+| $h(x)$ | (unkeyed) one-way hash function |
+| $r_A$, $n_A$ | random number (nonce) chosen by $A$ |
+| $t_A$, $T_A$ | timestamp taken from $A$'s clock |
+| "B" | the identifier (name) of $B$ placed inside a message |
+| $\mathrm{cert}_A$ | $A$'s public-key certificate (binds $A$'s identity to its public key) |
+| $k$, $W$ | a session key being transported or derived |
+
+A comma inside a function means concatenation of the fields: $E_K(r_B, \text{"B"})$ is the encryption of $r_B$ concatenated with $B$'s identifier.
+
+### The attacker model
+
+To judge a protocol we must say what the attacker can do. The lecture lists the capabilities briefly. The attacker can:
+
+- **record** messages,
+- **replay** them later, possibly in a different order, some repeatedly, some not at all,
+- **modify** part of a message or the whole message.
+
+The Handbook makes this precise as the **proxy attack model** (the cryptographer's threat model). All messages pass through a proxy controlled by the adversary. The adversary can **read, alter or delete** any message and **inject entirely new messages**. The adversary can also **start new protocol runs** with any honest party at any time, including runs in parallel with an ongoing run. This model is often called the Dolev–Yao model. It sounds pessimistic, but it describes real situations such as a Wi-Fi connection through an untrusted public access point. A protocol that survives this model also survives weaker attackers.
+
+The model also has assumptions. The most important is the **trusted-endpoints assumption**: the devices of honest $A$ and $B$ are not compromised, and they follow the protocol faithfully. Malware or side channels on an endpoint are outside the model and must be handled by other means. A second standard assumption is that **the primitives are secure**: the attacker cannot break AES or forge signatures. Attacks on protocols use the primitives exactly as designed and still win.
+
+<Callout type="exam" title="Security model questions">
+
+"Describe the attacker model for protocol analysis" asks for: (1) **attacker capabilities**: full control of the network: eavesdrop, record, replay, reorder, delay, modify, delete and inject messages, and start parallel runs with honest parties; (2) **assumptions**: the primitives are secure (no breaking of encryption or signatures, keys not guessable), honest parties follow the protocol, endpoints are trusted, long-term keys of honest parties are secret (unless a forward-secrecy or known-key model explicitly exposes them).
+
+</Callout>
+
+<Callout type="warning" title="Primitives are necessary, not sufficient">
+
+The slide "Protocols – the building blocks" says it directly: **secure primitives are necessary, yet not sufficient**. To play it safe a protocol needs a precise specification of what shall and shall not be done before, during and after the run, with restrictions on its use. **Assumptions are of critical importance.** Protocol analysis tools help, but they are not foolproof and they do not design protocols for you.
+
+</Callout>
+
+<KeyPoints>
+
+- Protocol = multi-party algorithm with precisely specified steps to reach an objective. Security goals: confidentiality, origin authentication, entity authentication, integrity, key establishment, non-repudiation.
+- Attacker controls the network: record, replay (reordered, repeated, dropped), modify, inject, start parallel runs.
+- Assumptions: secure primitives, honest and trusted endpoints. Protocol attacks do not break primitives.
+- Secure primitives are necessary but not sufficient. The checks each party performs are part of the protocol.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-26", "protocols-40"]} />
+
+## Entity authentication
+
+### What it means to authenticate
+
+In a protocol, "proving who you are" means **proving knowledge of a secret** that only the claimed party has. What you must trust depends on the type of key.
+
+<Compare title="What authentication relies on" left="Shared-key (symmetric) crypto" right="Public-key crypto" rows={[
+  ["Proof of identity", "Ability to encrypt/decrypt (or compute a MAC) with the shared key", "Ability to **sign** or to **decrypt** with the private key"],
+  ["Trust needed in", "The party the key is shared with (it could impersonate you as well)", "The party holding the private key, **and** the link between the public key and the identity (certificate)"],
+  ["Consequence", "Proves 'one of the key holders'. No non-repudiation.", "Can provide non-repudiation (only the signer could sign)"],
+]} />
+
+<Definition term="Unilateral entity authentication">
+
+A process by which a party $X$ gains assurance, through corroborative evidence linked to $A$'s identifier, that $A$ actively participated in the process (was "alive" during it). Only one side is authenticated (Handbook Def. 13.21).
+
+</Definition>
+
+<Definition term="Mutual entity authentication">
+
+A process whereby **each** of $A$ and $B$ gains assurance that the other actively participated in **a single integrated process**. Two independent unilateral runs glued together do not automatically give mutual authentication (Handbook Def. 13.22).
+
+</Definition>
+
+The Handbook pictures unilateral authentication as $A$ waving in a room with a one-way mirror. Whoever stands outside sees and recognises $A$, but $A$ does not know who is watching.
+
+Entity authentication alone is rarely enough. It gives assurance at **one instant**. A message that arrives a millisecond later may come from someone else, because the attacker can take over the connection. Entity authentication is therefore almost always **combined with key establishment** in one integrated protocol, and the subsequent traffic is protected by the established key. Gluing a separate authentication protocol to a separate key-exchange protocol is dangerous: the attacker can often substitute identities between the two parts.
+
+### Three families of secret-based authentication
+
+The slides classify secret-based entity authentication into three families:
+
+1. **Weak authentication**: passwords and PINs. The secret is revealed to (or derivable by) the verifier, it is low-entropy, and an eavesdropper who sees it can reuse it. Password-based protocols that avoid these problems are covered in the section on password protocols.
+2. **Challenge–response** (strong authentication): the claimant proves knowledge of a secret by answering a **time-variant challenge**. The secret itself is never sent, and an old response is useless for a new challenge.
+3. **Zero-knowledge**: the claimant proves knowledge of a secret so that the verifier learns **nothing** about the secret beyond the fact that the claimant knows it.
+
+The word *strong* in "X.509 strong authentication" historically just means "uses digital signatures rather than passwords".
+
+<KeyPoints>
+
+- Authentication = proof of knowledge of a secret. Symmetric: ability to encrypt/MAC, trust the co-holder of the key. Public-key: ability to sign/decrypt, trust the private-key holder and the key–identity binding.
+- Unilateral: one side gains assurance. Mutual: both, in one integrated process.
+- Entity authentication holds only at one instant. Combine it with key establishment.
+- Secret-based authentication: weak (passwords), challenge–response, zero-knowledge.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-27", "protocols-41"]} />
+
+## Freshness: time-variant parameters
+
+### Why freshness is needed
+
+A response that is correct but **old** proves nothing. If $A$ once proved its identity with message $m$, an attacker who recorded $m$ can send it again. The receiver must be able to tell that a message was created **during the current protocol run**. Values that provide this are called **time-variant parameters** (TVPs). The slides call them nonces in general. There are three kinds.
+
+<Definition term="Time-variant parameter (TVP)">
+
+A value included in protocol messages to give **freshness** (the message was created recently, in this run) and to bind messages of one run together, mainly to defeat replay and interleaving. There are three types: **random numbers**, **timestamps**, **sequence numbers**.
+
+</Definition>
+
+**Random numbers (challenges).** The verifier selects a number from a uniform distribution and sends it. A response that depends on it (for example contains it under encryption, a MAC or a signature) must have been created after the challenge was sent. For a 128-bit random number, the chance it equals one given earlier value is $2^{-128}$. By the birthday paradox, we expect the first repeated value only after about $2^{64}$ values. So an honest random challenge practically never repeats. Requirements: **unpredictable** and **non-repeating**. A predictable generator destroys the protocol.
+
+**Timestamps.** The sender includes its current time $t_A$. The receiver accepts the message if $t_A$ lies within an **acceptance window** around its own clock. This needs **secure, synchronized and distributed time** (clocks). One message is enough, so there is no interaction. However, any message replayed **inside** the window is accepted unless the receiver remembers the timestamps already seen in that window.
+
+**Sequence numbers (counters).** Each party keeps a counter for each partner and accepts a message only if its number is **greater by exactly one** than the last one (strict) or merely **larger** (monotonic increase check, which tolerates lost messages). This requires **counter maintenance** (state per partner) and a **reset policy** (what happens after a crash or wrap-around). Sequence numbers give **uniqueness**, not unpredictability. A typical use is a bank making sure a cheque or deposit is processed only once.
+
+<Compare title="Freshness mechanisms" left="Random numbers (challenge–response)" right="Timestamps / sequence numbers" rows={[
+  ["Messages needed", "At least 2 (challenge must be sent first): interactive", "1 message suffices: non-interactive"],
+  ["Who guarantees freshness", "The verifier (it chose the challenge)", "The sender's clock or counter"],
+  ["Infrastructure / state", "Good RNG at the verifier. The verifier remembers the outstanding challenge for the run.", "Timestamps: secure synchronized clocks. Counters: per-partner state plus a reset policy."],
+  ["Typical weakness", "Predictable or repeating RNG lets the attacker pre-compute or replay responses", "Timestamps: replay within the acceptance window, clock manipulation. Counters: state loss and resynchronisation."],
+  ["Property delivered", "Unpredictability and freshness", "Timeliness (timestamps) or uniqueness (counters)"],
+]} />
+
+<Callout type="note" title="The word nonce">
+
+*Nonce* means "number used once". The slides use it for all TVPs. The Handbook avoids the term because it is ambiguous: sometimes it means a counter (only uniqueness required) and sometimes a random challenge (unpredictability required). When a protocol says "nonce", state which property you need.
+
+</Callout>
+
+### Fresh keys and good keys
+
+<Definition term="Fresh key">
+
+A key that is not intentionally reused from a previous time (Handbook Def. 13.6).
+
+</Definition>
+
+<Definition term="Good key">
+
+A key that is cryptographically random (statistically random **and** unpredictable) and known only to the authorized parties. For session keys, a good key is usually also fresh. A password-derived key is **not** a good key in this strict sense (Handbook Def. 13.7).
+
+</Definition>
+
+<KeyPoints>
+
+- Freshness defeats replay. TVPs: random numbers, timestamps, sequence numbers.
+- Random challenge: interactive, needs an unpredictable RNG. 128-bit values repeat only after about $2^{64}$ draws.
+- Timestamp: 1 message, needs secure synchronized clocks. Weak to replay within the window and to clock changes.
+- Counter: 1 message, needs per-peer state and a reset policy. Gives uniqueness, not unpredictability.
+- Good key = random, unpredictable, known only to authorized parties, and usually fresh.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-02", "protocols-09", "protocols-18"]} />
+
+## Symmetric challenge–response
+
+The ISO/IEC 9798-2 standard specifies entity authentication with symmetric techniques. Alice and Bob **share a secret key** $K$. In all variants the claimant $A$ proves that it can encrypt (or MAC) a fresh value with $K$.
+
+### Timestamp-based (one pass)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (claimant)
+  participant B as Bob (verifier)
+  A->>B: E_K(t_A, "B")
+  Note right of B: decrypt, check t_A is in the acceptance window, check "B" is my name
+```
+
+$B$ decrypts and checks that $t_A$ is close to its own time and that the identifier is "B". The identifier says for whom the message is intended. It prevents an attacker from sending the same ciphertext to someone else who shares $K$, or back to $A$ (see reflection below).
+
+**Attacks (slide "Symmetric techniques I"):**
+
+- **Replay within the window**: the attacker records $E_K(t_A, \text{"B"})$ and replays it quickly, while $t_A$ is still within the validity window. $B$ accepts the attacker as $A$.
+- **Clock change**: the attacker records $E_K(t_A, \text{"B"})$. Later the attacker manipulates $B$'s clock (for example by spoofing the time-synchronisation service) so that $B$ believes it is again time $t_A$, then replays the message.
+
+**Fixes:** $B$ keeps a list of all timestamps accepted within the current window and rejects duplicates. Keep the window small. Use an **authenticated** time source. Alternatively, switch to random challenges, which do not depend on clocks at all.
+
+With timestamps, mutual authentication takes two passes: $A \to B: E_K(t_A, \text{"B"})$ and $A \leftarrow B: E_K(t_B, \text{"A"})$. This variant is in the standard but not on the slides.
+
+### Random-number-based unilateral (two passes)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (claimant)
+  participant B as Bob (verifier)
+  B->>A: r_B
+  A->>B: E_K(r_B, "B")
+  Note right of B: decrypt, check r_B is the challenge I sent and "B" is my name
+```
+
+Bob chooses a fresh random challenge $r_B$. Only someone who knows $K$ can produce $E_K(r_B, \cdot)$. Because $r_B$ is new, the response cannot be an old recording.
+
+**Simplest attack (slide "Symmetric techniques II"):** the attacker eavesdrops and records pairs $[r_B, E_K(r_B, \text{"B"})]$ **until $r_B$ repeats**, and then sends the right response. Alternatively, the attacker **influences or predicts** Bob's random generator. If the attacker can predict the next $r_B$, it can ask Alice in advance (or find in its archive) the matching response. **Fix:** a good, unpredictable RNG with long challenges (for example 128 bits), so repetition is negligible.
+
+### Why the identifier "B" is inside: reflection
+
+Suppose the identifier were missing: $B \to A: r_B$, $A \to B: E_K(r_B)$. Suppose also that both $A$ and $B$ can play both roles, which is normal with a shared key. Mallory wants to convince Bob that she is Alice, without knowing $K$:
+
+```mermaid
+sequenceDiagram
+  participant B as Bob
+  participant M as Mallory
+  B->>M: r_B (Bob challenges "Alice")
+  M->>B: r_B (new run, Mallory as Alice challenges Bob)
+  B->>M: E_K(r_B) (Bob answers his own challenge)
+  M->>B: E_K(r_B) (reflected answer for run 1)
+  Note over B: run 1 accepted, Mallory authenticated as Alice
+```
+
+This is a **reflection attack**: the attacker sends a challenge back to its originator in a parallel run, so the originator answers it himself. **Fix:** put the identity of the intended verifier (or a direction indicator) inside the cryptographic protection. Bob answering a challenge from "A" produces $E_K(r_B, \text{"A"})$, while run 1 expects $E_K(r_B, \text{"B"})$, so the reflected answer is rejected. Other fixes: use different keys for each direction ($K_{AB} \ne K_{BA}$), or have the verifier refuse challenges equal to its own outstanding challenge.
+
+Try every combination yourself: pick the freshness mechanism, switch protections on and off, and watch which attacks go through.
+
+<ProtocolLab />
+
+### Mutual authentication with random numbers (three passes)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: r_B
+  A->>B: E_K(r_A, r_B, "B")
+  Note right of B: check r_B and "B", learn r_A
+  B->>A: E_K(r_B, r_A)
+  Note left of A: check r_A and r_B match
+```
+
+$A$ authenticates to $B$ by encrypting $B$'s challenge. In the same message $A$ sends its own challenge $r_A$. $B$ answers with $E_K(r_B, r_A)$. The **reversed order** of the nonces makes message 3 different from message 2, so message 2 cannot be reflected as message 3. Both nonces link the three messages into **one** run, which makes it mutual authentication in one integrated process.
+
+The same protocol based on **MACs** (the slide's second variant):
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: r_B
+  A->>B: r_A, MAC_K(r_A, r_B, "B")
+  B->>A: MAC_K(r_B, r_A, "A")
+```
+
+A MAC cannot be inverted, so $r_A$ must be sent in clear next to it. Here both identifiers are included, which again kills reflection.
+
+<Callout type="exam" title="How to assess a symmetric authentication protocol">
+
+Ask four questions: (1) **Freshness**: is there a nonce or timestamp inside the protected part? If not, it is open to **replay**. (2) **Direction / identity**: is the intended recipient's name (or a direction bit) protected? If not, check for **reflection**. (3) **Binding**: are all messages of one run linked by the same nonces? If not, check for **interleaving**. (4) **Who chooses what is encrypted**: can the attacker make a party encrypt or sign arbitrary data? That makes the party an **oracle**.
+
+</Callout>
+
+<KeyPoints>
+
+- ISO/IEC 9798-2 (symmetric): timestamp $E_K(t_A, \text{"B"})$. Nonce $r_B$, then $E_K(r_B, \text{"B"})$. Mutual: $r_B$, then $E_K(r_A, r_B, \text{"B"})$, then $E_K(r_B, r_A)$. The MAC variant sends $r_A$ in clear.
+- Timestamp attacks: replay within the window, clock change. Fix: remember used timestamps, small window, authenticated time.
+- Nonce attacks: wait for $r_B$ to repeat, predict or influence the RNG. Fix: long unpredictable nonces.
+- The identifier "B" (or direction) prevents reflection. The reversed nonce order distinguishes messages 2 and 3.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-03", "protocols-17", "protocols-28"]} />
+
+## Public-key challenge–response
+
+With public keys, $A$ proves possession of its private key either by **decrypting** something encrypted for it or by **signing** something fresh (ISO/IEC 9798-3 covers the signature-based variants).
+
+### Option 1: ability to decrypt
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (claimant)
+  participant B as Bob (verifier)
+  B->>A: h(r), "B", P_A(r, "B")
+  Note left of A: decrypt, check hash of r equals h(r) and the name is "B"
+  A->>B: r
+```
+
+Bob picks a random $r$, encrypts it with Alice's public key and sends it with $h(r)$. Only Alice can decrypt and return $r$. **Why the witness $h(r)$?** Without it, anyone could send Alice any ciphertext $c$ and Alice would return its decryption. Alice would be a **decryption oracle**: an attacker could use her to decrypt intercepted messages (a chosen-ciphertext attack). With $h(r)$, Alice returns $r$ only after checking that it matches $h(r)$. That proves the sender already knew $r$, so Alice reveals nothing new. The slide puts it this way: "$h(r)$ enables proving knowledge of $r$ without revealing its value to the attacker". $h$ must be one-way, so the attacker cannot get $r$ from $h(r)$.
+
+### Option 2: ability to sign
+
+**Timestamp-based, unilateral:**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: cert_A, t_A, "B", S_A(t_A, "B")
+```
+
+Attacks are the same as for symmetric timestamps: **replay** within the window and **clock change**.
+
+**Random-number-based, unilateral:**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: r_B
+  A->>B: cert_A, r_A, "B", S_A(r_A, r_B, "B")
+```
+
+**Why $r_A$?** If Alice signed only $r_B$, then Bob (or an attacker pretending to be Bob) would choose **exactly** the data Alice signs. Alice would become a **signing oracle** for chosen messages, for example a value that is also a valid hash of a contract. The slide says "$r_A$ used against chosen-plaintext attacks". Mixing in her own random $r_A$ means Alice never signs data fully chosen by someone else. The attacks are otherwise the same as with symmetric techniques: predictable or repeated $r_B$.
+
+**Mutual authentication:**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: r_B
+  A->>B: cert_A, r_A, "B", S_A(r_A, r_B, "B")
+  B->>A: cert_B, "A", S_B(r_B, r_A, "A")
+```
+
+### X.509 strong three-pass authentication (Handbook)
+
+The Handbook's first example is a slightly different version. All three messages are signed and every message carries the identity of its target:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: x, S_A(x), cert_A with x = (r_a, ID_B)
+  B->>A: y, S_B(y), cert_B with y = (r_b, ID_A, r_a)
+  A->>B: z, S_A(z) with z = (ID_B, r_b)
+```
+
+Each side checks the certificate, the signature, that the target identity is its own, and that the returned nonce is the one it sent. Linking (1) and (2) by $r_a$, and (2) and (3) by $r_b$, stops replay and impersonation.
+
+<Compare title="Signature-based vs decryption-based authentication" left="Signature (S_A)" right="Decryption (P_A, return r)" rows={[
+  ["Proof", "A can sign a fresh value", "A can decrypt a fresh value"],
+  ["Oracle danger", "Signing oracle: fix with own nonce r_A in the signed data", "Decryption oracle: fix with witness h(r)"],
+  ["Evidence for third parties", "Signature is transferable evidence (later non-repudiation possible)", "Returned r convinces only B"],
+]} />
+
+<KeyPoints>
+
+- Public-key authentication: prove possession of the private key by decrypting ($P_A(r)$, return $r$) or by signing ($S_A(\dots)$).
+- The witness $h(r)$ stops $A$ from being a decryption oracle. The own nonce $r_A$ stops $A$ from signing attacker-chosen text.
+- Timestamps give replay and clock-change risks. Nonces give the repeat and predictability risks known from symmetric techniques.
+- Every message names its intended recipient. Nonces link the messages of a run.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-05", "protocols-29"]} />
+
+## Attacks on protocols
+
+The slide "Types of attacks on protocols" lists: **man-in-the-middle, replay, reflection, interleave, oracle (chosen-text), forced delay, …**. The Handbook adds key control, unknown key-share and small-subgroup attacks. Each one is shown below with a trace and a fix.
+
+### Replay
+
+<Definition term="Replay attack">
+
+The attacker records a valid message (or part of one) from an earlier run and sends it again later, in the same or another context, to impersonate a party or to make a party reuse an old key.
+
+</Definition>
+
+Example (Handbook Ex. 13.16): RSA key transport $A \to B: E_B(k)$. From $B$'s view this could be a replay of **last year's** message carrying a compromised key $k$. Fix: $B$ first sends a fresh $r_B$, and $A$ replies $E_B(r_B, k)$. Now $B$ knows the message was created after its challenge. General fix: include a TVP (nonce, timestamp, counter) in the cryptographically protected part.
+
+### Reflection
+
+<Definition term="Reflection attack">
+
+The attacker sends a message (typically a challenge) back to the party that originated it, usually in a new parallel run, so that this party answers its own challenge. The answer is then used to complete the original run.
+
+</Definition>
+
+Handbook Example 13.3. The flawed protocol is $A \to B: ID_A, r_a$ and $A \leftarrow B: \mathrm{MAC}_k(r_a)$. Attacker $C$ intercepts (1) and starts a new run "as $B$":
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant C as Carol (attacker)
+  A->>C: ID_A, r_a (intended for Bob)
+  C->>A: ID_B, r_a (new run, Carol as Bob)
+  A->>C: MAC_k(r_a)
+  C->>A: MAC_k(r_a) (answer for run 1)
+  Note over A: Alice accepts Carol as Bob
+```
+
+**Fix:** include the direction or the identity in the MAC, for example $\mathrm{MAC}_k(r_a, ID_B)$. Alternatively use unidirectional keys, or reject an incoming challenge equal to one's own outstanding challenge. A human would notice the same $r_a$ coming back. A program does not, unless the check is in the protocol.
+
+### Interleaving (message splicing)
+
+<Definition term="Interleaving attack">
+
+An attack where the adversary combines messages from two or more runs (parallel or past) of the same protocol, so that one honest party unknowingly produces the message the attacker needs in another run. Reflection is a special case. Design rule: **beware parallel runs**.
+
+</Definition>
+
+Handbook Example 13.4. Protocol: (1) $A \to B: ID_A, r_a$. (2) $A \leftarrow B: ID_B, r_b, S_B(r_b, r_a, ID_A)$. (3) $A \to B: \hat r_a, S_A(\hat r_a, r_b, ID_B)$. Attacker $C$ wants $B$ to believe that $C$ is $A$:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant C as Carol (attacker)
+  participant B as Bob
+  C->>B: (1B) ID_A, r_a (Carol as Alice)
+  B->>C: (2B) ID_B, r_b, S_B(r_b, r_a, ID_A)
+  C->>A: (1A) ID_B, r_b (Carol as Bob, new run)
+  A->>C: (2A) ID_A, r'_a, S_A(r'_a, r_b, ID_B)
+  C->>B: (3B) r'_a, S_A(r'_a, r_b, ID_B)
+  Note over B: Bob accepts Carol as Alice
+```
+
+The attack works because message (2) of one run and message (3) of the other have the **same structure**: a fresh nonce followed by a signature on (own nonce, received nonce, partner ID). The identifiers in the messages do not help, because they are correct in both runs. **Fix:** break the symmetry, so that a message of one type can never be accepted as another type. For example, add a message-type or role field inside the signature ("response" vs "initiation"), or make (3) sign something different from what (2) signs, such as $S_A(r_b, r_a, ID_B)$ that includes the nonce $B$ received in (1).
+
+### R-COMSET: an interleaving attack using an oracle
+
+The lecture shows a family of public-key protocols with combined authentication and key transport.
+
+**COMSET** (unilateral authentication of $A$ to $B$, key transport from $B$ to $A$):
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: r_B, P_A(r_B, r_A, K_B)
+  A->>B: r_A
+```
+
+Only Alice can decrypt and return $r_A$, so Alice is authenticated. $K_B$ is transported to her. $r_B$ appears in clear and inside the encryption, to convince $A$ that $B$ knows the content of the encrypted message.
+
+**R-COMSET** (mutual authentication, confidential exchange of two key parts):
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) r1A, P_B(A, K_A, r1A, r2A, TVP_A)
+  B->>A: (2) r1B, r2A, P_A(B, K_B, r1B, r2B, TVP_B)
+  A->>B: (3) r2B
+```
+
+The final key is computed as a **one-way function** of $K_A$ and $K_B$. The slides note that XOR-ing them is prone to attacks (Burmester '94).
+
+**Interleaving attack on R-COMSET (slide).** M intercepts (2) and plays both roles:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant M as Mallory
+  participant B as Bob
+  A->>B: (1) r1A, P_B(A, K_A, r1A, r2A, TVP_A)
+  B->>M: (2) r1B, r2A, P_A(B, K_B, r1B, r2B, TVP_B), intercepted
+  M->>A: (i) r1B, P_A(B, K_B, r1B, r2B, TVP_B), as Bob opening a new run
+  M->>A: (2') r1M, r2A, P_A(B, K_M, r1M, r2M, TVP_M), as Bob in run 1
+  A->>M: (ii) r1A', r2B, P_B(A, K_A', r1A', r2A', TVP_A')
+  M->>B: (3') r2B, as Alice
+  M->>A: (iii) "Communication problem", aborts run 2
+```
+
+The trick: the encrypted part of message (2) has **exactly the format of message (1) with roles swapped**, $P_A(B, K, r_1, r_2, TVP)$. Mallory forwards it to Alice as the opening message (i) of a new run "from Bob". Alice dutifully decrypts it and, as responder, returns $r_{2B}$ **in clear** in (ii). Alice has acted as a **decryption oracle**. Mallory now uses $r_{2B}$ to complete the original run with Bob (3'). Meanwhile Alice received Mallory's (2') with key part $K_M$ chosen by Mallory. Result: Bob believes he completed mutual authentication with Alice, who knows $K_B$. In fact Alice never saw $K_B$ in run 1. She holds the attacker-chosen $K_M$ instead, and Mallory got the confirmation value $r_{2B}$ without being able to decrypt. The parties end with inconsistent keys, and the authentication guarantee is broken.
+
+**RRC (Revised R-COMSET)** fixes it:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) r1A, P_B(A*, K_A, r1A, r2A, TVP*_A)
+  B->>A: (2) P_A(B*, K_B, r2A, r_B, TVP*_B)
+  A->>B: (3) r_B
+```
+
+Message (2) now has a different structure from (1): it contains $A$'s challenge $r_{2A}$ inside the encryption, and the starred fields (the slides mark modified identity/TVP fields with *) distinguish the roles. So **A does not behave like an oracle**: $A$ returns $r_B$ only when it appears in a reply to $A$'s own challenge. Message (3) can also be a **one-way function of $r_B$** (for example $h(r_B)$), so even then the plaintext is not revealed.
+
+**Helsinki protocol:** a further simplification.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) P_B(A, K_A, r_A, TVP*_A)
+  B->>A: (2) P_A(B*, K_B, r_A, r_B, TVP*_B)
+  A->>B: (3) r_B
+```
+
+$r_{1A}$ is eliminated. Its redundancy/integrity check by $A$ is gone. Recall that its original role was "to convince about knowledge of the encrypted message". The slide calls it effectively a modification of the **Needham–Schroeder public-key protocol** (next).
+
+### Needham–Schroeder public-key protocol and Lowe's attack
+
+The slides show the protocol with key parts $K_A$, $K_B$, which also serve as nonces:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) P_B(K_A, A)
+  B->>A: (2) P_A(K_A, K_B)
+  A->>B: (3) P_B(K_B)
+```
+
+The slide remark: **to detect replay, session keys (or at least their images, for example hashes) have to be kept**. Nothing in the messages is time-dependent for $B$, so $B$ can recognise a replayed (1) only by remembering all $K_A$ values it has already seen.
+
+<Deep title="Lowe's attack on Needham–Schroeder public key (not on the slides)">
+
+In 1995 Gavin Lowe found a man-in-the-middle attack on this 1978 protocol. It works when Alice voluntarily starts a run with a dishonest party Mallory (who has a legitimate key pair):
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant M as Mallory
+  participant B as Bob
+  A->>M: (1) P_M(K_A, A)
+  M->>B: (1') P_B(K_A, A)
+  Note over M,B: Mallory plays Alice
+  B->>A: (2) P_A(K_A, K_B)
+  Note over A,B: Mallory relays unread
+  A->>M: (3) P_M(K_B)
+  M->>B: (3') P_B(K_B)
+  Note over B: Bob thinks he talks to Alice. Mallory knows K_A and K_B
+```
+
+Alice decrypts Bob's message (2) for Mallory. Again a decryption oracle, this time because (2) does not say **who** sent it. **Lowe's fix:** put the responder's identity in message (2): $P_A(K_A, K_B, B)$. Alice then sees "B" while she expected "M" and aborts. This is exactly why the identity $B^*$ appears inside message (2) of RRC and Helsinki.
+
+</Deep>
+
+The widget steps through the attack and lets you switch Lowe's fix on.
+
+<LoweAttackLab />
+
+### Man-in-the-middle
+
+<Definition term="Man-in-the-middle (MITM) attack">
+
+An active attacker places itself between $A$ and $B$, runs one protocol instance with $A$ (posing as $B$) and another with $B$ (posing as $A$), and relays (possibly modifying) traffic. Each honest party shares a key with the attacker while believing it shares one with the other. The Handbook also calls it a *middleperson* attack. Typical victim: **unauthenticated** key establishment such as plain Diffie–Hellman (trace in the Diffie–Hellman section).
+
+</Definition>
+
+**Fix:** authenticate the key-establishment messages with long-term keys whose binding to identities is trusted: signatures plus certificates (STS), a shared password (EKE, PAKE), or a pre-shared key.
+
+### Oracle (chosen-text) attacks
+
+<Definition term="Oracle (chosen-text) attack">
+
+The attacker makes an honest party perform a cryptographic operation (decrypt, sign, encrypt, MAC) on data the attacker chose, and uses the result elsewhere. The honest party acts as an "oracle" for its own secret key.
+
+</Definition>
+
+Examples above: decryption without the witness $h(r)$, signing only $r_B$ without $r_A$, and A in R-COMSET or Needham–Schroeder decrypting and returning a nonce. **Fixes:** never sign or decrypt-and-return attacker-chosen data alone. Add your own randomness ($r_A$). Require proof that the requester already knows the plaintext ($h(r)$). Return a one-way function of the plaintext instead of the plaintext. Use separate keys for separate purposes.
+
+### Forced delay
+
+<Definition term="Forced delay attack">
+
+The attacker intercepts a message and delivers it **later** (unmodified) at a time of its choosing. Unlike replay, the message is delivered only once. It still arrives at an unexpected time.
+
+</Definition>
+
+Random-number challenge–response alone does not detect a delayed *first* message from the initiator. Timestamps (with a small window) or explicit expiry times detect it.
+
+### Further attacks from the Handbook
+
+- **Key control**: in "key agreement" $k = f(r_a, r_b)$, the party that receives the other's value first (say $B$) can try about $2^s$ candidate values $r_b$ until $s$ chosen bits of $k$ have a desired pattern (or are all zero). Contribution by both parties does **not** by itself prevent one party from controlling the key. Fix: commitments (send $h(r_b)$ first, reveal later).
+- **Small-subgroup attack**: a special case of key control in Diffie–Hellman. The attacker replaces a public value with an element of a small subgroup, which forces the shared key into a tiny set (sometimes 0 or 1). Fix: validate received public keys (range check $2 \le d \le p-1$ and subgroup membership $d^q = 1 \bmod p$, or elliptic-curve point validation).
+- **Unknown key-share (identity misbinding)**: $A$ ends up sharing a key with $B$ while believing it shares it with $C$ (or vice versa). Fix: bind the identities into the key (put the IDs into the KDF input, or into the signed or MAC-ed data).
+
+<Callout type="tip" title="Matching conversations">
+
+A quick sanity test for "is this manipulation an attack?": when an honest party accepts, does its transcript of messages match the partner's transcript? If yes (for example the attacker only relayed messages unchanged), the manipulation is harmless. Some protocols enforce this: each side sends a MAC over the whole transcript as seen from its side.
+
+</Callout>
+
+<Compare title="Replay vs reflection vs interleaving" left="Replay" right="Reflection / interleaving" rows={[
+  ["Source of the reused message", "An earlier run (past)", "A parallel run (now), possibly in the other role"],
+  ["Sent to", "Usually the same recipient again", "Reflection: back to the originator. Interleaving: honest parties are used as building blocks for each other."],
+  ["Defeated by", "Freshness (nonce, timestamp, counter) inside the protected part", "Identities or direction inside the protected part, asymmetric message formats, linking nonces"],
+]} />
+
+<KeyPoints>
+
+- Replay: reuse an old message. Fix: TVP inside the protected part.
+- Reflection: send a challenge back to its originator. Fix: identity or direction inside the MAC or encryption, or unidirectional keys.
+- Interleaving: splice messages of parallel runs. Fix: different structure per message type, bind nonces and identities.
+- Oracle: make an honest party sign or decrypt chosen data. Fix: own nonce, witness $h(r)$, return $h(\cdot)$ not the plaintext.
+- MITM: break unauthenticated key exchange. Fix: authenticate with certified long-term keys or a password.
+- Forced delay: deliver a message late. Fix: timestamps or expiry.
+- R-COMSET: the encrypted part of (2) equals the format of (1), so A decrypts and leaks $r_{2B}$. RRC and Helsinki fix it with role marks and nonce binding.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-31", "protocols-32", "protocols-33", "protocols-42"]} />
+
+## Zero-knowledge proofs
+
+### Proof of knowledge
+
+Challenge–response protocols still leak a little: the verifier sees values computed with the secret (ciphertexts, signatures on chosen data). A **zero-knowledge** (ZK) protocol lets the prover convince the verifier that it **knows** a secret while revealing nothing else about it.
+
+<Definition term="Proof of knowledge">
+
+An interactive proof in which a prover convinces a verifier that it knows a secret. It must satisfy:
+- **Completeness**: an honest prover and honest verifier succeed, so the proof of the prover's (true) claim is accepted with overwhelming probability.
+- **Soundness**: a dishonest prover who does not know the secret cannot convince an honest verifier, except with negligible probability. (The slide wording: a dishonest prover cannot convince the verifier without knowing, i.e. effectively being able to reveal, the secret.)
+
+</Definition>
+
+<Definition term="Zero-knowledge property">
+
+A protocol is zero-knowledge if the communication between prover and verifier **can be simulated without access to the secret**. A transcript that anyone could produce cannot teach the verifier anything about the secret.
+
+</Definition>
+
+### Witness – challenge – response
+
+All classic ZK identification protocols have three moves:
+
+```mermaid
+sequenceDiagram
+  participant A as Prover A
+  participant B as Verifier B
+  A->>B: witness (commitment to a fresh random value)
+  B->>A: challenge (random)
+  A->>B: response (depends on secret, witness randomness and challenge)
+  Note right of B: verify with A's public value
+```
+
+1. **Witness**: $A$ commits to a fresh random value (for example $t = g^v$ for random $v$). This fixes $A$'s choices **before** it sees the challenge.
+2. **Challenge**: $B$ sends a random question.
+3. **Response**: $A$ answers using the secret and the random value. The answer is checkable with public information, but on its own it is uniformly random-looking.
+
+Why it works. A prover who can answer **two different challenges for the same witness** must know the secret, because the secret can be computed from the two answers. That gives soundness. A cheater who guesses the challenge in advance can prepare a witness for that one challenge only. So the cheater's success is bounded by the probability of guessing the challenge. Repeating rounds makes this negligible.
+
+**Schnorr-style proof (used in the Handbook's J-PAKE):** public $y = g^x$, secret $x$. Witness $t = g^v$ for random $v$. Challenge $c$. Response $r = v - xc \bmod q$. The verifier checks $t = g^{r} \cdot y^{c}$. This holds because $g^{v - xc} g^{xc} = g^v$. In the **non-interactive** version (the Fiat–Shamir heuristic), the challenge is computed as a hash $c = H(g, t, y, \text{context incl. sender ID})$ instead of being sent by the verifier. J-PAKE uses exactly this form.
+
+<Deep title="Fiat–Shamir identification (classic textbook ZK example)">
+
+Setup: $n = pq$ (factors secret). The prover's secret is $s$, public $v = s^2 \bmod n$. One round:
+
+1. Witness: $A$ picks random $r$ and sends $x = r^2 \bmod n$.
+2. Challenge: $B$ sends a random bit $e \in \{0, 1\}$.
+3. Response: $A$ sends $y = r \cdot s^e \bmod n$. $B$ checks $y^2 \equiv x \cdot v^e \pmod n$.
+
+A cheater who guesses $e$ beforehand can prepare $x$ for that $e$ (for $e = 1$: pick $y$, send $x = y^2 / v$). So the cheater passes one round with probability $1/2$. After $t$ independent rounds the cheating probability is $2^{-t}$. For example $t = 20$ gives about one in a million. Answering both $e = 0$ ($y_0 = r$) and $e = 1$ ($y_1 = rs$) for the same $x$ reveals $s = y_1 / y_0$. This is soundness. Each single answer is just a random square root and reveals nothing. This is zero knowledge.
+
+</Deep>
+
+<KeyPoints>
+
+- Proof of knowledge: completeness (honest succeeds) and soundness (cheater fails).
+- Zero-knowledge: the transcript can be simulated without the secret, so the verifier learns nothing.
+- Structure: witness (commitment), challenge, response.
+- Soundness: two answers to one witness reveal the secret. Cheating probability per round = the chance of guessing the challenge. Repeat rounds.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-13", "protocols-10", "protocols-39"]} />
+
+## Key establishment concepts
+
+### Transport vs agreement
+
+<Definition term="Key establishment">
+
+A process or protocol whereby a shared secret becomes available to two or more parties for subsequent cryptographic use (slides). Handbook: a process by which two parties end up sharing a key known only to them (and possibly other parties they trust).
+
+</Definition>
+
+<Definition term="Key transport">
+
+One party creates (or obtains) a secret value and **securely transfers** it to the other(s).
+
+</Definition>
+
+<Definition term="Key agreement">
+
+A shared secret is **derived** by two (or more) parties as a function of information contributed by, or associated with, each of them, (ideally) such that **no party can predetermine the resulting value**.
+
+</Definition>
+
+<Compare title="Key transport vs key agreement" left="Key transport" right="Key agreement" rows={[
+  ["Who determines the key", "One party chooses it", "All parties contribute. Ideally no one can predetermine it."],
+  ["How it reaches the other", "Sent encrypted (symmetric under a shared key, or public-key encryption)", "Never sent. Each party computes it from exchanged values."],
+  ["Typical examples", "RSA key transport, KEM, Kerberos (KDC creates k), AKEP2, EKE", "Diffie–Hellman, STS, DHEKE, J-PAKE, symmetric: k = f(r_A, r_B)"],
+  ["Trust in the key's quality", "Receiver must trust the sender's RNG", "Each party's own contribution guarantees freshness for it"],
+  ["Forward secrecy", "Not with a long-term transport key (compromise of the private key exposes all transported keys)", "Yes with ephemeral DH and keys deleted after use"],
+]} />
+
+<Definition term="Key encapsulation mechanism (KEM)">
+
+A specialised key transport: $\mathrm{kemEncrypt}(pub) \to (K, C)$ generates a fresh random key $K$ **and** its encryption $C$ under the receiver's public key. The sender keeps $K$ and sends $C$. The receiver computes $K = \mathrm{kemDecrypt}(priv, C)$. Example: RSA-KEM. The motivation is efficiency and simpler security proofs than "encrypt a padded key".
+
+</Definition>
+
+The term **key exchange** is ambiguous. Some authors use it for key establishment in general, others for key agreement only. The Handbook uses it only qualified, as in "Diffie–Hellman key exchange".
+
+### Why session keys
+
+<Definition term="Session key">
+
+A short-term key used for a limited period (a session) and then discarded. It is established with the help of long-term keys (shared master keys, private keys, passwords).
+
+</Definition>
+
+The slide "Use of session (short-term) keys" gives four reasons. Learn them verbatim. This is an explicit exam example.
+
+1. **Limit the volume of ciphertext** under one key available for cryptanalytic attack.
+2. **Limit the window of exposure** (time and data volume) if a key is compromised.
+3. **Avoid storing a large number of distinct keys**: keys are created only when actually needed.
+4. **Create independence across sessions and/or applications**: compromise of one session key does not affect others.
+
+The public-key slides add a practical motive for **hybrid** schemes: public-key algorithms are **slow**. So use them only to set up a symmetric session key, and encrypt bulk data symmetrically.
+
+### Short-term vs long-term keys and DH key types
+
+<Compare title="Long-term vs session keys" left="Long-term key" right="Session key" rows={[
+  ["Lifetime", "Months/years (master key, private key, password)", "One session"],
+  ["Purpose", "Authenticate parties, protect or establish session keys", "Protect actual data"],
+  ["Compromise impact", "All future sessions. Past sessions too, unless forward secrecy.", "Ideally only that session (known-key security)"],
+]} />
+
+<Definition term="Static vs ephemeral DH keys">
+
+**Static** DH keys are long-term ($y_A = g^{x_A}$, often in a certificate). **Ephemeral** keys are fresh for each run and deleted afterwards. A DH exchange with one ephemeral and one static key is **half-static**. If the static key is in a certificate, the result is **half-certified**.
+
+</Definition>
+
+With static keys only, every pair $(A, B)$ has the fixed key $K_{AB} = g^{x_A x_B}$ without any interaction. It is authenticated through the CA, but it is the **same every time** and has no forward secrecy.
+
+<KeyPoints>
+
+- Key transport: one party chooses the key and sends it protected. Key agreement: both contribute, the key is computed, ideally no one predetermines it.
+- KEM = key transport that generates the key itself (RSA-KEM).
+- Why session keys: limit ciphertext for cryptanalysis, limit exposure after compromise, avoid storing many keys, independence across sessions and applications. Plus the speed of hybrid encryption.
+- Static vs ephemeral vs half-static DH keys.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-01", "protocols-24", "protocols-25"]} />
+
+## Key establishment properties
+
+### Did key establishment succeed?
+
+<Definition term="Implicit key authentication">
+
+The assurance to one party that **no one except the specific other party** (and possibly trusted parties) **could** have gained access to a given key. It says nothing about whether the other party actually has the key.
+
+</Definition>
+
+<Definition term="Key confirmation">
+
+The assurance to one party that **the other party actually has** a given key (Handbook: a process by which $B$ provides evidence to $A$ that a particular key $k$ is actually known by $B$). It is typically done by using the key: $B$ sends $\mathrm{MAC}_k(\text{known value})$ or an encryption of a known value under $k$.
+
+</Definition>
+
+<Definition term="Key receipt indication">
+
+An indication to one party that the other party **received** the key. It is weaker than confirmation: it says the key arrived, not that the other party could recover and use it.
+
+</Definition>
+
+Implicit key authentication combined with key confirmation is called **explicit key authentication**. Key confirmation can usually be added cheaply with one extra MAC or encrypted message, which is why papers often omit it.
+
+<Compare title="Implicit key authentication vs key confirmation" left="Implicit key authentication" right="Key confirmation" rows={[
+  ["Question answered", "Who else *could* know the key?", "Does the partner *actually* know the key?"],
+  ["Typical mechanism", "Key encrypted for B only, or derived from B's authenticated key", "B uses the key: MAC_k(known data) or E_k(known data)"],
+  ["Example", "A sends E_B(r_B, k): A knows only B can recover k", "STS: data encrypted under K proves the sender knows K"],
+]} />
+
+### Effects of key compromise
+
+<Definition term="Perfect forward secrecy (PFS)">
+
+Compromise of long-term secret keys does **not** compromise **past** session keys. Handbook: a protocol offers forward secrecy if the session key is not put at risk by later exposure of any long-term keys used by the protocol.
+
+</Definition>
+
+<Definition term="Known-key attack resistance">
+
+Compromise of past session keys does not allow (a) a **passive** adversary to compromise **future** session keys, or (b) an **active** adversary to **impersonate** another party in the future.
+
+</Definition>
+
+<Definition term="Post-compromise security (PCS)">
+
+Even if the full state of a run (session keys **and** long-term keys) is compromised, later sessions between the same parties are not put at risk. Security "heals" after a compromise, for example by mixing in fresh ephemeral DH secrets (Handbook Def. 13.23).
+
+</Definition>
+
+Forward secrecy looks **backwards** in time: a leak today must not expose yesterday's sessions. Post-compromise security looks **forwards**: a leak today must not expose tomorrow's sessions.
+
+<Compare title="Forward secrecy vs post-compromise security" left="Forward secrecy" right="Post-compromise security" rows={[
+  ["Compromised", "Long-term keys, later", "Full state of a session (session plus long-term keys)"],
+  ["Protected", "Earlier sessions", "Later sessions"],
+  ["Mechanism", "Ephemeral DH, keys deleted after use, one-way key evolution", "Fresh ephemeral secrets mixed into each new key (double ratchet)"],
+]} />
+
+**Which protocols have forward secrecy?**
+
+| Protocol | Forward secrecy? | Why |
+|---|---|---|
+| RSA key transport $E_B(k)$ | No | $B$'s private key later decrypts every recorded $E_B(k)$ |
+| Password-protected transport $\{K_i, r_a\}_w$ | No | Learning $w$ decrypts all recorded $K_i$ (Handbook Ex. 13.10) |
+| Kerberos | No | $K_{AT}$, $K_{BT}$ reveal $k$ from the recorded messages |
+| NIST KAS2 (RSA, both contribute) | No | Both RSA private keys recover the inputs |
+| Static–static DH $g^{x_A x_B}$ | No | Fixed key computable from long-term keys |
+| Ephemeral DH, STS | **Yes** | Ephemeral $a, b$ deleted. Long-term keys only sign. |
+| Ephemeral RSA key pair (deleted after the session) | Yes | Any public-key encryption with an ephemeral key pair can give FS (Handbook Exercise 13.4) |
+
+### Protocol goals checklist
+
+The Handbook's Table 13.1 of typical goals (for communication between $A$ and $B$):
+
+| Goal | Meaning |
+|---|---|
+| G1 Aliveness of B | B is currently active |
+| G2 Directed entity authentication | B recently sent a message intended for or responding to A |
+| G3 Shared session key | A and B have a key no one else should have |
+| G4 Key confirmation (B to A) | A has evidence that B knows $K$ |
+| G5 Key freshness | $K$ was recently created, not from an older session |
+| G6 Forward secrecy | $K$ is safe even if long-term keys are exposed later |
+
+**Example (Handbook 13.12, half-certified DH):** $A \to B: t_A = g^a$. $B$'s static key $y_B$ is in a certificate. $K = y_B^{\,a} = t_A^{\,x_B}$. A gets key authentication and freshness, B gets neither. Nobody gets key confirmation, entity authentication or forward secrecy (compromise of $x_B$ exposes all keys).
+
+<KeyPoints>
+
+- Implicit key authentication: only the intended partner *could* know the key. Key confirmation: the partner *does* know it. Explicit key authentication = both. Key receipt indication: the key arrived.
+- PFS: long-term key leak does not expose past session keys. Known-key resistance: a session key leak does not expose future keys or allow impersonation. PCS: security recovers after a full state leak.
+- No FS: RSA transport, Kerberos, password-wrapped keys, static DH. FS: ephemeral DH (STS), ephemeral key pairs.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-06", "protocols-12", "protocols-34", "protocols-20"]} />
+
+## Symmetric key transport and derivation
+
+### Key refresh with a shared key
+
+Alice and Bob already share a long-term key $K$ and want a fresh session key $r_A$ chosen by Alice.
+
+**One message, timestamp:**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: E_K(r_A, t_A, "B")
+```
+
+**Challenge–response (random number or sequence number $n_B$):**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  B->>A: n_B
+  A->>B: E_K(r_A, n_B, "B")
+```
+
+$t_A$ or $n_B$ gives $B$ freshness, so $B$ is not tricked into reusing an old (possibly compromised) key. "B" prevents reflection. $r_A$ is the new key.
+
+**Deriving a key** instead of transporting it: $A \to B: r_A$ in clear. Both compute the new key $W = E_K(r_A)$. The attacker sees $r_A$ but cannot compute $E_K(r_A)$ without $K$. This gives no authentication and no confirmation, and the attacker can replay an old $r_A$ to force reuse of an old $W$.
+
+### AKEP2: authenticated key refresh
+
+AKEP2 (Authenticated Key Exchange Protocol 2) uses two long-term keys: $K$ for a MAC $h_K$ (authentication) and $K'$ for a keyed one-way function $h'_{K'}$ (key derivation).
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: r_A
+  B->>A: ("B", "A", r_A, r_B), h_K("B", "A", r_A, r_B)
+  A->>B: ("A", r_B), h_K("A", r_B)
+  Note over A,B: new key W = h'_K'(r_B)
+```
+
+Message 2 proves $B$'s knowledge of $K$ on $A$'s fresh challenge. Message 3 proves $A$'s knowledge of $K$ on $B$'s fresh challenge. This gives mutual entity authentication. Identities in the MAC stop reflection. The session key is derived from $r_B$ with a separate key $K'$, so it never travels. It is key derivation (computed, not sent), with implicit key authentication. AKEP2 has no forward secrecy, because $K'$ plus the recorded $r_B$ yield $W$.
+
+### Key derivation functions and context
+
+A raw shared secret (for example a DH output) is normally **not** used directly. It is input as a **master key** to a **key derivation function (KDF)** that derives separate **working keys**: one for encryption, one for the MAC, one per direction. This follows the old principle that **a key should not be used for multiple purposes**. The KDF also takes **context information**: party identifiers, session ID, nonces, public keys, the intended key usage and the key length. Binding identities into the derived key stops unknown key-share / misbinding attacks. NIST SP 800-108 recommends including party identifiers. HKDF (RFC 5869, extract-then-expand with HMAC) is the standard general KDF. A **password-based KDF** (PBKDF) is a different tool, built to be slow for low-entropy passwords.
+
+### Key chains and ratchets
+
+**Hash chain (Handbook Ex. 13.9):** $K_0 = K_M$, $K_{i+1} = h(K_i, i+1)$, one key per day.
+- Compromise of $K_M$ exposes **all** keys.
+- Compromise of $K_i$ exposes all **later** keys $K_j$, $j > i$.
+- Compromise of $K_{50}$ does **not** expose $K_1, \dots, K_{49}$ ($h$ is one-way).
+
+**Symmetric ratchet:** $k \to H(k) \to H(H(k)) \to \dots$ where each old key is **deleted** immediately. This gives forward-secrecy-like protection of past sessions, but anyone who learns the current key can compute all future ones.
+
+**Double ratchet** (Signal): each step also mixes in a fresh **ephemeral DH** output. An attacker needs both the chain key and the new DH secret, so security is restored after a compromise. This gives **post-compromise security** on top of forward secrecy.
+
+### Shamir's no-key protocol (three-pass)
+
+Key transport **without any shared or public key**. It needs a **commutative** cipher: $E_{K_B}(E_{K_A}(X))$ can be decrypted by $K_A$ and then $K_B$ in either order. A classic instance is exponentiation modulo a prime, $E_K(X) = X^K \bmod p$.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) E_KA(X)
+  B->>A: (2) E_KB(E_KA(X))
+  Note left of A: A removes her layer
+  A->>B: (3) E_KB(X)
+  Note right of B: B removes his layer and gets X
+```
+
+After 3 passes both share $X$.
+
+<Callout type="danger" title="Two classic traps">
+
+**1. XOR is commutative but useless here.** With $E_K(X) = X \oplus K$ the three messages are $X \oplus K_A$, $X \oplus K_A \oplus K_B$, $X \oplus K_B$. An eavesdropper XORs all three and gets $X$. **2. No authentication.** Mallory intercepts (1) and plays "Bob" with her own key $K_M$: she returns $E_{K_M}(E_{K_A}(X))$, and Alice obligingly removes her layer and sends $E_{K_M}(X)$. **MITM** recovers $X$. Fix: authenticate the messages (signatures, MACs with a pre-shared key).
+
+</Callout>
+
+<KeyPoints>
+
+- Symmetric key transport: $E_K(r_A, t_A, \text{"B"})$ or $n_B$, then $E_K(r_A, n_B, \text{"B"})$. Derivation: send $r_A$, key $W = E_K(r_A)$.
+- AKEP2: $r_A$; then $(B, A, r_A, r_B)$ with $h_K(\dots)$; then $(A, r_B)$ with $h_K(\dots)$. Key $W = h'_{K'}(r_B)$. Mutual authentication, no FS.
+- KDF: master key to separate working keys, with context (IDs, nonces, usage). One key, one purpose.
+- Hash chain: forward-only compromise. Double ratchet adds PCS.
+- Shamir three-pass: commutative cipher, 3 messages. XOR breaks it. No authentication means MITM.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-08", "protocols-37"]} />
+
+## Key distribution centres and Kerberos
+
+### Trusted third parties
+
+With $n$ users and pairwise keys, the system needs $n(n-1)/2$ keys. Instead, each user shares one long-term (master) key with a **trusted third party** $T$:
+
+- **KDC (key distribution centre)**: $T$ **generates** a session key and distributes it to $A$ and $B$, each copy encrypted under that user's master key.
+- **KTC (key translation centre)**: $A$ generates the key, sends it to $T$ encrypted under $K_{AT}$, and $T$ **re-encrypts** ("translates") it under $K_{BT}$ for $B$.
+
+The slide "Involvement of trusted parties" distinguishes:
+
+- When: for **system setup** and/or **every protocol run**.
+- How: **off-line** (only beforehand, e.g. a CA issuing certificates), **on-line** (contacted during the run, but not on the data path), **in-line** (an intermediary on the communication path).
+- What: key transport and/or key generation.
+- Kind of trust: **trust to keep secrets** (a KDC knows all session keys) vs **trust to certify data** (a CA only vouches for bindings and never sees secrets).
+- Assumptions: the TTP follows the prescribed course of action, does not knowingly collaborate with attackers, and so on.
+
+**Hybrid key distribution** (slide) keeps the private-key **KDC**. The KDC shares a secret **master key** with each user and distributes **session keys** under master keys, while **public-key** cryptography is used to distribute the **master keys**. This is especially useful with widely distributed users. Rationale: **performance** and **backward compatibility**.
+
+### Needham–Schroeder symmetric-key protocol
+
+Kerberos is "based on Needham–Schroeder", so the original is worth knowing. This protocol is not on the slides.
+
+<Deep title="Needham–Schroeder shared-key (1978) and the Denning–Sacco attack">
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant T as Server T
+  participant B as Bob
+  A->>T: A, B, N_A
+  T->>A: E_KAT(N_A, B, k, E_KBT(k, A))
+  A->>B: E_KBT(k, A)
+  B->>A: E_k(N_B)
+  A->>B: E_k(N_B - 1)
+```
+
+$A$ has freshness from $N_A$. $B$ has **no** freshness for message 3: nothing in $E_{K_{BT}}(k, A)$ is new to $B$. **Denning–Sacco attack (1981):** if an old session key $k$ is ever compromised, the attacker replays the old message 3, answers $B$'s challenge using the known $k$, and impersonates $A$ indefinitely. **Fix:** a timestamp (or a nonce from $B$) inside the ticket. Kerberos took the **timestamp** route, plus a ticket lifetime $L$.
+
+</Deep>
+
+### Kerberos
+
+<Definition term="Kerberos">
+
+A trusted key-server system from MIT: centralised, symmetric-key, third-party authentication in a distributed network. Users can access services across the network **without trusting every workstation**. Instead, all trust a central authentication server. Its protocol is based on Needham–Schroeder with timestamps.
+
+</Definition>
+
+**Concept (slides):**
+- **Authentication Server (AS)**: users first identify themselves to the AS, which issues a non-corruptible credential, the **ticket-granting ticket (TGT)**.
+- **Ticket Granting Server (TGS)**: users then request access to individual services from the TGS on the basis of their TGT, and receive service tickets. The user does not need to re-enter the password for every service.
+
+**Simplified protocol (slides).** $T$ shares $K_{AT}$ with $A$ and $K_{BT}$ with $B$. $L$ = lifetime. $\mathrm{ticket}_B = E_{K_{BT}}(k, \text{"A"}, L)$ and $\mathrm{auth} = E_k(\text{"A"}, T_A)$:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (client)
+  participant T as T (KDC)
+  participant B as Bob (server)
+  A->>T: (1) "A", "B", n_A
+  T->>A: (2) ticket_B, E_KAT(k, n_A, L, "B")
+  A->>B: (3) ticket_B, auth = E_k("A", T_A)
+  B->>A: (4) E_k(T_A)
+```
+
+What each element does:
+- $n_A$: freshness of (2) for $A$ (T's reply is not a replay). "B" inside (2): $A$ checks it got a key for the right server.
+- $\mathrm{ticket}_B$: delivers $k$ to $B$ through $A$. $A$ cannot read or alter it. It binds $k$ to "A" and lifetime $L$.
+- $\mathrm{auth}$ (the authenticator): proves that the sender of (3) knows $k$ **now** ($T_A$ is fresh, "A" must match the ticket). This authenticates $A$ to $B$.
+- (4) $E_k(T_A)$: proves $B$ could decrypt the ticket and authenticator. This authenticates $B$ to $A$ (mutual) and gives key confirmation to $A$.
+- $L$: the ticket can be reused until it expires, which saves steps (1)–(2) for repeated access.
+
+**Handbook version** (Algorithm 13.1). It uses authenticated encryption and adds extra key material: $\mathrm{token}_A = \{ID_A, t_a, k_a\}_{k_s}$ and (4) $= \{t_a, k_b\}_{k_s}$. The working key for a subsession can then be derived from fresh $k_a$ and $k_b$ rather than the reused $k_s$. In the slides the authenticator is $E_k(\text{"A"}, T_A)$ and (4) is $E_k(T_A)$, without these extra keys.
+
+**Properties and weaknesses:**
+- Requires **secure, synchronized clocks**. This is hard in distributed systems, which is why timestamp-based protocols are relatively rare.
+- **No forward secrecy**: if $K_{AT}$, $K_{BT}$ (or $T$) are compromised, every recorded $k$ is exposed.
+- $T$ is fully trusted (it knows all session keys) and is a single point of failure.
+- $k$ is "fresh" only in a broad sense. It stays valid for the whole lifetime $L$.
+- History: Kerberos v4 (1989) was the first public version. v5 (1993, RFC 1510, now RFC 4120 from 2005) is still used in many operating systems.
+
+<KeyPoints>
+
+- KDC generates keys. KTC translates keys from A under $K_{AT}$ to $K_{BT}$. A TTP can be off-line, on-line or in-line, and trusted to keep secrets or to certify data.
+- Hybrid key distribution: KDC with symmetric master keys, master keys distributed by public key. Rationale: performance and backward compatibility.
+- Kerberos: AS issues the TGT, TGS issues service tickets. Messages: (1) A, B, $n_A$. (2) $\mathrm{ticket}_B$, $E_{K_{AT}}(k, n_A, L, B)$. (3) $\mathrm{ticket}_B$, $E_k(A, T_A)$. (4) $E_k(T_A)$.
+- Kerberos needs synchronized clocks, has no forward secrecy, and T knows all keys. Origin: Needham–Schroeder, fixed against Denning–Sacco replay by timestamps.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-04", "protocols-38", "protocols-43"]} />
+
+## Public-key key transport
+
+### Merkle's simple secret key transfer (1979)
+
+1. $A$ generates a new **temporary** public key pair.
+2. $A$ sends $B$ the public key and its identity.
+3. $B$ generates session key $K$ and sends it to $A$, encrypted with the supplied public key.
+4. $A$ decrypts, and both use $K$.
+
+**Problem:** nothing authenticates the public key. An opponent can **intercept and impersonate both halves** of the protocol:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant M as Mallory
+  participant B as Bob
+  A->>M: PU_A, "A" (intended for Bob)
+  M->>B: PU_M, "A"
+  B->>M: E_PU_M(K)
+  Note over M: decrypts K
+  M->>A: E_PU_A(K)
+  Note over A,B: both use K, Mallory reads everything
+```
+
+**Fix:** authenticate the public key (certificate or signature from a long-term key).
+
+### Basic RSA key transport (Handbook 13.16)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (client)
+  participant B as Bob (server)
+  B->>A: cert_B, r_B
+  A->>B: E_B(r_B, k)
+```
+
+Without $r_B$, (2) could be a replay of last year's message. With $r_B$, B knows (2) is fresh. Remaining properties: **unilateral** authentication (A knows only B can read $k$, which is implicit key authentication for A, but B has no idea who sent it), **no key confirmation** for A, **no forward secrecy**. This is the classic browser–server TLS situation: the server is authenticated, and the client is authenticated by a password over the channel.
+
+### Signed key transport: three variants (slides)
+
+1. **Encrypting signed keys**: $A \to B: P_B(S_A(\text{"B"}, k, t_A))$. The optional timestamp $t_A$ also authenticates A to B. This works **only with message-recovery signatures** (B must recover $k$ from the signature itself). It is also long: the signature must fit inside one public-key encryption block.
+2. **Separated encryption and signature**: $A \to B: P_B(k, t_A), S_A(\text{"B"}, k, t_A)$. This works **only with appendix signatures**. The signature travels in clear, so it must not reveal $k$, and a message-recovery signature would reveal it.
+3. **Signing encrypted keys**: $A \to B: t_A, P_B(\text{"A"}, k), S_A(\text{"B"}, t_A, P_B(\text{"A"}, k))$. The signature is over the ciphertext. "A" inside the encryption is essential: otherwise attacker C could strip $A$'s signature, sign $P_B(k)$ himself, and B would believe the key came from C (an unknown key-share). With "A" encrypted, B sees a mismatch.
+
+<Definition term="Pivotal envelope principle">
+
+The paper-letter analogy: you **sign** the letter and **then** put it into the **envelope** (encrypt). Sign-then-encrypt is the **safe default**. The signature is hidden (it does not reveal who is communicating), and it is made over the plaintext, so it cannot be stripped and replaced without opening the envelope.
+
+</Definition>
+
+### X.509 two-pass with key establishment (slides)
+
+Define $D_A = (t_A, r_A, \text{"B"}, P_B(k_1))$ and $D_B = (t_B, r_B, \text{"A"}, P_A(k_2))$:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: cert_A, D_A, S_A(D_A)
+  B->>A: cert_B, D_B, S_B(D_B)
+```
+
+This gives mutual authentication with key establishment: each side transports a key part ($k_1$, $k_2$) under the partner's public key and signs it together with a timestamp, a nonce and the recipient's name. Freshness relies on **timestamps** (plus nonces to detect replays within the window). Compare the Handbook's three-pass X.509 above, which uses nonces only and no clocks.
+
+<KeyPoints>
+
+- Merkle 1979: temporary key pair, unauthenticated, MITM impersonates both halves.
+- RSA transport $E_B(r_B, k)$: B gets freshness, A gets implicit key authentication. No origin authentication, no confirmation, no FS.
+- Encrypting signed keys: needs message recovery. Separate encryption and signature: needs appendix signatures. Signing encrypted keys: put "A" inside the encryption.
+- Pivotal envelope: sign, then encrypt (safe default).
+- X.509 two-pass: $\mathrm{cert}$, $D$, $S(D)$ with $D = (t, r, \text{peer}, P_{\text{peer}}(k_i))$.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-16", "protocols-35", "protocols-44"]} />
+
+## Diffie–Hellman and authenticated DH
+
+### Classic Diffie–Hellman
+
+The parties share a public prime $p$ and generator $\alpha$ of $\mathbb{Z}_p^*$. $A$ picks secret $x$, $B$ picks secret $y$.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (secret x)
+  participant B as Bob (secret y)
+  A->>B: alpha^x mod p
+  B->>A: alpha^y mod p
+  Note over A,B: both compute K = alpha^xy mod p
+```
+
+<Formula title="Diffie–Hellman shared key">
+
+$$
+K = (\alpha^{y})^{x} = (\alpha^{x})^{y} = \alpha^{xy} \bmod p
+$$
+
+A passive eavesdropper sees $\alpha^x$ and $\alpha^y$. Computing $\alpha^{xy}$ from them is the computational Diffie–Hellman problem, believed hard for well-chosen groups (it would be easy if discrete logs were easy).
+
+</Formula>
+
+DH is **key agreement**: both contribute and nothing secret is transmitted. With ephemeral $x$, $y$ deleted after use, it gives **forward secrecy**. However, plain DH has **no authentication at all**.
+
+### Man-in-the-middle on DH
+
+Eve sits between them, with her own secrets $x'$ and $y'$:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice (x)
+  participant E as Eve (x', y')
+  participant B as Bob (y)
+  A->>E: alpha^x
+  E->>B: alpha^x'
+  B->>E: alpha^y
+  E->>A: alpha^y'
+  Note left of A: K_A = alpha^(x y')
+  Note right of B: K_B = alpha^(x' y)
+  Note over E: Eve knows both K_A and K_B
+```
+
+Alice shares $\alpha^{xy'}$ with Eve, and Bob shares $\alpha^{x'y}$ with Eve. Eve decrypts each message from Alice with $K_A$, reads or modifies it, re-encrypts it under $K_B$ and forwards it (and the same in the other direction). Neither party notices anything. Try it in the toy below by switching on the MITM option.
+
+<DiffieHellmanToy />
+
+**Fixes:** authenticate the exchanged values: sign them (STS), certify static keys (half-certified or static DH, Unified Model), encrypt them with a shared password (DHEKE), or MAC them with a pre-shared key. Also **validate** the received values (range and subgroup checks) against small-subgroup attacks, and use a KDF that includes identities.
+
+### Station-to-Station (STS)
+
+STS (Diffie, van Oorschot, Wiener, 1992) is authenticated DH key agreement using **signatures**. Each party has a signature key pair and a certificate.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: (1) g^a
+  Note right of B: K = (g^a)^b
+  B->>A: (2) g^b, E_K(cert_B, S_B(g^b, g^a))
+  Note left of A: K = (g^b)^a, decrypt, verify signature
+  A->>B: (3) E_K(cert_A, S_A(g^a, g^b))
+  Note right of B: decrypt, verify, accept K as shared with A
+```
+
+What each part provides:
+- **Mutual entity authentication**: each party signs both fresh exponentials. The partner's fresh exponential acts as the challenge, so the signature cannot be replayed.
+- **MITM prevented**: Eve cannot produce $B$'s signature over $(g^{b'}, g^a)$ for her own $g^{b'}$.
+- **Forward secrecy**: the long-term keys are used only to **sign**. $K$ depends on ephemeral $a$, $b$, which are deleted.
+- **Key freshness**: each party's own fresh exponential influences $K$.
+- **Key confirmation**: the encryption under $K$ shows the partner knows $K$.
+- **Anonymity** (against passive observers): the certificates are sent encrypted.
+- In practice working keys are derived from $K$ by a KDF. The original STS does not sign explicit identities, so binding IDs into the KDF is recommended.
+- If $p$ and $g$ are not fixed in advance but sent unprotected, an active attacker can manipulate them. Fix the parameters or authenticate them.
+
+<Compare title="Plain DH vs STS" left="Plain (ephemeral) DH" right="STS" rows={[
+  ["Passive eavesdropper", "Secure (CDH assumption)", "Secure"],
+  ["Active MITM", "Broken", "Prevented by signatures over both exponentials"],
+  ["Entity authentication", "None", "Mutual"],
+  ["Key confirmation", "None", "Yes (use of K for encryption)"],
+  ["Forward secrecy", "Yes (if ephemeral)", "Yes"],
+]} />
+
+<Deep title="Other DH variants in the Handbook">
+
+- **NIST Unified Model:** each side sends $ID$ and an ephemeral $g^a$ or $g^b$. The key is $K = g^{ab} \,\|\, g^{x_A x_B}$ (ephemeral part plus static certified part), passed through a KDF. It gives freshness, forward secrecy (through the ephemeral part) and mutual key authentication (through the static part), but **no entity authentication and no key confirmation**. Receivers check $2 \le d \le p-1$ and $d^q \equiv 1 \pmod p$.
+- **NIST KAS2 (RSA, bilateral confirmation):** $c_1 = E_B(ID_A, r_a)$, $c_2 = E_A(r_b)$, $K_0 = H(c_1, c_2)$, MACs under $K_0$ in both directions. It gives key confirmation and freshness, but **no forward secrecy** (both RSA private keys reveal everything).
+- **MTI-style variants** combine static and ephemeral values in different ways to trade off entity authentication, key authentication, confirmation and forward secrecy.
+
+</Deep>
+
+<KeyPoints>
+
+- DH: $\alpha^x$, $\alpha^y$, giving $K = \alpha^{xy} \bmod p$. Key agreement, secure against passive attackers, FS if ephemeral, **no authentication**.
+- MITM: Eve substitutes $\alpha^{x'}$ and $\alpha^{y'}$, shares $\alpha^{xy'}$ with A and $\alpha^{x'y}$ with B, and relays with re-encryption.
+- STS: $g^a$. Then $g^b$, $E_K(\mathrm{cert}_B, S_B(g^b, g^a))$. Then $E_K(\mathrm{cert}_A, S_A(g^a, g^b))$. Mutual authentication, key confirmation, FS, identity hiding.
+- Validate DH public values. Derive working keys by a KDF that includes the IDs.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-07", "protocols-14", "protocols-20", "protocols-30"]} />
+
+## Password-based protocols
+
+### Why ordinary protocols fail with passwords
+
+Passwords and PINs have **low entropy**. If a protocol message is a deterministic function of the password (for example $E_P(r_A)$ or $h(P, r)$), an eavesdropper can run an **offline dictionary attack**: try each candidate password against the recorded transcript, with no further interaction. A password-derived key is therefore not a "good key".
+
+**Escalatory protocols** (the slides' name; also PAKE, password-authenticated key exchange) solve this with a novel combination of symmetric and asymmetric cryptography:
+
+- password-based authentication **and** key establishment,
+- based on **low-entropy** data (passwords, PINs),
+- **resistant to offline** brute-force and dictionary attacks,
+- **still vulnerable to online attacks**: an attacker can always guess a password in a real run with the server. The defence is rate limiting and lockout.
+- **no secure storage required** on the client side (the user remembers the password).
+- Examples: EKE, DHEKE, MEKE, DWEKE, SPEKE, AEKE, ASPEKE, BSPEKE, BEKE, SRP, PDM, …; the Handbook adds J-PAKE, SPAKE2 and Dragonfly (SAE, Wi-Fi).
+
+<Compare title="Offline vs online password guessing" left="Offline attack" right="Online attack" rows={[
+  ["What the attacker needs", "A recorded transcript (or a stolen hash)", "Live interaction with a party for every guess"],
+  ["Speed", "As fast as the attacker's hardware", "Limited by the network and server"],
+  ["Defence", "PAKE design: the transcript gives no way to test a guess", "Rate limiting, lockout, monitoring. Cannot be eliminated by protocol design."],
+]} />
+
+### Encrypted Key Exchange (EKE)
+
+$A$ and $B$ share password $P$. (Bellovin and Merritt, 1992.)
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: E_P(V_A) with V_A a fresh public key
+  Note right of B: decrypt V_A with P, generate session key K
+  B->>A: E_P(E_VA(K))
+  A->>B: E_K(R_A)
+  B->>A: E_K(R_A, R_B)
+  A->>B: E_K(R_B)
+```
+
+- $A$ generates a fresh (ephemeral) key pair. The public key $V_A$ is encrypted **symmetrically with the password**.
+- $B$ obtains $V_A$ using $P$, generates session key $K$, and encrypts it **asymmetrically** under $V_A$ and **symmetrically** under $P$.
+- The last three messages are challenge–response under $K$. They resist **replay** and **check that the key is correct** (key confirmation). $R_X$ can be a random number or a timestamp.
+
+**Why offline guessing fails:** a guess $P'$ decrypts $E_P(V_A)$ to some value $V'$. Since $V_A$ is a random-looking public key, the attacker cannot tell whether $V'$ is right. To test $V'$ the attacker would need to decrypt $E_{V_A}(K)$, which requires the ephemeral **private** key. Each password guess needs a new active run. EKE works very well with DH, but also with RSA or ElGamal (care is needed so that the encrypted values look uniformly random).
+
+### DHEKE
+
+EKE based on DH. The DH values are encrypted with the password: $E_P(\alpha^x \bmod \beta)$ and $E_P(\alpha^y \bmod \beta)$, with $\beta$ a (safe) prime. **No separate transmission of $K$** is needed, since $K$ is derived from $\alpha^{xy} \bmod \beta$.
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: E_P(alpha^x mod beta)
+  B->>A: E_P(alpha^y mod beta), E_K(R_B)
+  A->>B: E_K(R_A, R_B)
+  B->>A: E_K(R_A)
+```
+
+This is a complete protocol and the base for more complex ones. The slide adds, with a smiley, that the size of the modulus $\beta$ protected by a password **may be shorter**: the attacker never sees the plain DH values, which makes attacks on the DH group harder.
+
+### J-PAKE (Handbook)
+
+J-PAKE (Hao and Ryan, 2008) is a **balanced** PAKE: both sides know the same password $w$. Each party sends two DH-style public values with **zero-knowledge proofs** (Schnorr, made non-interactive) that it knows the exponents. Then each sends a value raised to (exponent × $w$) with another ZKP. Both obtain $K = g^{(c_1 + d_1) c_2 d_2 w}$, which is fed to a KDF. Checks such as "reject if a value $\equiv 1$" and subgroup membership are mandatory. **Key confirmation is not built in**, but is easily added. It is efficient on elliptic curves (RFC 8236).
+
+<KeyPoints>
+
+- Low-entropy secrets plus deterministic protocol messages give offline dictionary attacks.
+- PAKE / escalatory protocols: resist offline guessing, but online guessing remains, so rate-limit it. No secure client storage is needed.
+- EKE: $E_P(V_A)$, then $E_P(E_{V_A}(K))$, then a 3-message challenge–response under $K$ (replay protection and key check).
+- DHEKE: $E_P(\alpha^x)$, $E_P(\alpha^y)$, and $K$ from $\alpha^{xy}$. No separate transport of $K$.
+- J-PAKE: balanced PAKE with Schnorr ZK proofs. No built-in key confirmation.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-15", "protocols-45"]} />
+
+## Non-repudiation
+
+<Definition term="Non-repudiation">
+
+A service that prevents a party from successfully denying an action it took. It needs evidence that convinces a **third party** (a judge), so it requires digital signatures (or a trusted third party), not shared-key MACs.
+
+</Definition>
+
+**Non-repudiation of origin: easy.**
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: cert_A, E_B(m_AB), S_A(A, B, m_AB)
+  Note right of B: S_A(A, B, m_AB) is the proof of origin
+```
+
+**Non-repudiation of receipt: tricky.** The intended protocol:
+
+```mermaid
+sequenceDiagram
+  participant A as Alice
+  participant B as Bob
+  A->>B: E_B(A, B, m_AB)
+  B->>A: S_B(A, B, m_AB) is the proof of receipt
+```
+
+The problem: once $B$ has decrypted $m_{AB}$, it has what it wants, and it can simply answer *"Sorry, $m_{AB}$ arrived corrupted"* (or not answer at all). $A$ cannot prove that $B$ received the message. Cryptography alone cannot force the last step. **Non-cryptographic / logistical support is necessary**: a **trusted third party** (various kinds of service, for example escrow, a delivery agent that releases the message only against a signed receipt, or a notary).
+
+<Compare title="Non-repudiation of origin vs receipt" left="Origin" right="Receipt" rows={[
+  ["Who must provide evidence", "Sender A, who wants to send (cooperates naturally)", "Recipient B, who already has the message and may not cooperate"],
+  ["Mechanism", "A's signature on (A, B, m)", "B's signature on (A, B, m), only enforceable through a TTP or fair-exchange setup"],
+  ["Difficulty", "Easy", "Tricky: B can claim corruption or non-delivery"],
+]} />
+
+<KeyPoints>
+
+- Origin: $S_A(A, B, m_{AB})$ next to $E_B(m_{AB})$ is enough.
+- Receipt: $B$ can deny or claim corruption after reading. This needs a TTP (escrow or delivery service), not only cryptography.
+- Non-repudiation needs signatures or a TTP, not MACs.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-19", "protocols-46"]} />
+
+## Distributing public keys
+
+Public-key protocols assume that $A$ has $B$'s **authentic** public key. The slides list four methods, in increasing order of security. (Certificates and PKI are covered in more depth in the *Certificates, PKI & TLS* chapter.)
+
+1. **Public announcement**: users send their keys to recipients or broadcast them, for example PGP keys appended to e-mails or posted to newsgroups or mailing lists. **Major weakness: forgery.** Anyone can create a key claiming to be someone else and broadcast it. Until the forgery is discovered, the forger can masquerade as the claimed user.
+2. **Publicly available directory**: keys are registered with a trusted directory that contains $\{\text{name}, \text{public key}\}$ entries. Participants register securely and can replace their key at any time. The directory is published periodically and can be accessed electronically. It is **still vulnerable to tampering or forgery** (of the directory or the access to it).
+3. **Public-key authority**: tighter control over distribution. Users must know the authority's public key and interact with it **in real time** for every key they need.
+4. **Public-key certificates**: a certificate binds an identity to a public key (usually with a validity period, usage rights, …) and is **signed by a trusted CA**. Anyone who knows the CA's public key can verify it **without real-time access** to the authority.
+
+**Public-key authority protocol** (slide figure):
+
+```mermaid
+sequenceDiagram
+  participant A as Initiator A
+  participant PKA as PK authority
+  participant B as Responder B
+  A->>PKA: (1) Request, Time1
+  PKA->>A: (2) E_PRauth(PU_b, Request, Time1)
+  A->>B: (3) E_PU_b(ID_A, N1)
+  B->>PKA: (4) Request, Time2
+  PKA->>B: (5) E_PRauth(PU_a, Request, Time2)
+  B->>A: (6) E_PU_a(N1, N2)
+  A->>B: (7) E_PU_b(N2)
+```
+
+"Encrypting" with the authority's private key $PR_{auth}$ is effectively a signature. Echoing the Request and Time lets $A$ check that the answer belongs to its request and is fresh. Messages 3, 6 and 7 are a nonce handshake that authenticates $A$ and $B$ to each other. The drawback: the authority is a **bottleneck** that must be on-line. Certificates remove this: $A$ and $B$ simply exchange $C_A = E(PR_{auth}, [Time_1, ID_A, PU_a])$ and $C_B$.
+
+### Certificates, extensions, revocation
+
+**X.509 certificate fields:** version, serial number, signature algorithm identifier, issuer name, validity period (not before / not after), subject name, subject's public-key info. Version 2 adds issuer and subject unique identifiers. Version 3 adds **extensions**. The signature of the CA covers everything.
+
+**Extensions** are type–value pairs with an optional **critical flag**. If the flag is set, the extension must be processed (if recognised), otherwise the certificate must be **rejected**. This protects CAs against software that ignores an extension it does not implement. Ideally extensions are processed according to the issuer's semantic intent, but the actual definitions of critical-flag usage are very vague.
+
+**Revocation and key reliance:**
+- **Conservative**: a key or certificate is **invalid** unless we are explicitly and reliably told otherwise (fresh confirmation from a trusted party). This is useful in disputes.
+- **Liberal**: a key or certificate is **valid** unless we are explicitly and reliably told otherwise (for example by a CRL).
+
+**CRL (certificate revocation list)**: an "anti-certificate" that cancels certificates, simulating credit-card blacklisting. Problems: it is not issued frequently enough to be effective against an attacker, it is expensive to distribute, and it is vulnerable to simple DoS (an attacker blocks CRL delivery, so revocation is never seen). There is also the slides' "self-signed certificates!!!" warning (a self-signed root cannot meaningfully be revoked by itself). Peak load is another problem: at a CRL expiry all relying parties download the new CRL at once.
+
+<Formula title="CRL peak load (slide example)">
+
+$$
+\frac{10^{7}\ \text{clients} \times 1\ \text{MB}}{60\ \text{s}} \approx 1.7 \times 10^{5}\ \text{MB/s} \approx 167\ \text{GB/s}
+$$
+
+The slide rounds this to "~150 GB/s". In any case it is a self-inflicted DDoS. Ad-hoc fixes: CRL **segmentation** by urgency (level of reliance), and **delta CRLs** (only changes since the last full CRL).
+
+</Formula>
+
+**OCSP (Online Certificate Status Protocol)**: ask the CA (a responder) whether a certificate is still valid. It acts as a simple front end to the CRL. The status is "good", "revoked" or "unknown". **"Not revoked" doesn't have to mean "good"**. "Unknown" can mean anything from "never issued" to "issued, but I can't find a CRL for it".
+
+**PGP web of trust**: there is no central CA. Users sign each other's keys, which more closely reflects real-life trust. Milgram's experiments (and Erdős numbers) suggest that any two people can be linked through fewer than ten people (including the two). Bob knows B and D, who know A and C, who know Alice, so Bob can trust that the key came from Alice.
+
+**Identity-based systems**: users have no explicit public keys. The public key is derived from the identity (for example an e-mail address). A trusted third party is still needed at some stage to link identities to **private keys** (it computes them, so it could also hold them). Further issues: ensuring identity uniqueness, and revocation.
+
+**Public-key distribution of secret keys**: obtain a public key by one of the methods above, then use it for secrecy or authentication of a **symmetric session key**, because public-key algorithms are slow.
+
+### Standards: ISO/IEC 11770 (key management)
+
+| Part | Topic |
+|---|---|
+| 1 | Key management framework |
+| 2 | Mechanisms using symmetric techniques |
+| 3 | Mechanisms using asymmetric techniques |
+| 4 | Mechanisms based on weak secrets (passwords) |
+| 5 | Group key management |
+| 6 | Key derivation |
+
+**ISO/IEC 11770-3** contains: secret key agreement (**11** mechanisms), secret key transport (**6**), public key transport without a TTP (**2**) and using a CA (**1**). Related standards: **ISO/IEC 9798-2/-3** (entity authentication with symmetric and digital-signature techniques), NIST SP 800-56A/B/C (DH-based and RSA-based key establishment, KDFs), SP 800-108 (KDFs), RFC 5869 (HKDF).
+
+<KeyPoints>
+
+- Public announcement (forgery), directory (tampering), public-key authority (on-line bottleneck), certificates (off-line CA signature).
+- X.509: issuer, subject, validity, public key, extensions with a critical flag. CA signature.
+- Revocation: conservative vs liberal reliance. CRL is slow, costly, DoS-able, with peak loads (about 150 GB/s on the slide). Delta and segmented CRLs. OCSP: good/revoked/unknown, and "not revoked" does not mean "good".
+- PGP web of trust, identity-based systems (TTP knows private keys).
+- ISO/IEC 11770 parts 1–6. 11770-3: 11 agreement, 6 transport, 2 + 1 public-key transport.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-11", "protocols-23", "protocols-21"]} />
+
+## Designing and assessing protocols
+
+<Timeline items={[
+  { year: "1976", title: "Diffie–Hellman", text: "Public key agreement over an open channel, unauthenticated." },
+  { year: "1978", title: "Needham–Schroeder", text: "Shared-key (with trusted server) and public-key protocols." },
+  { year: "1979", title: "Merkle key transfer", text: "Temporary key pair. Shown to be open to MITM." },
+  { year: "1981", title: "Denning–Sacco", text: "Replay of a compromised old session key against Needham–Schroeder shared-key. Fix: timestamps." },
+  { year: "1989 / 1993", title: "Kerberos v4 / v5", text: "MIT trusted key server. v5 in RFC 1510, later RFC 4120 (2005)." },
+  { year: "1992", title: "STS and EKE", text: "Signed DH with key confirmation (Diffie, van Oorschot, Wiener). Password-protected key exchange (Bellovin, Merritt)." },
+  { year: "1994", title: "Burmester", text: "XOR combination of key parts shown to be prone to attacks (cited for R-COMSET)." },
+  { year: "1995", title: "Lowe's attack", text: "MITM on Needham–Schroeder public key, 17 years after publication. Fix: responder ID in message 2." },
+  { year: "2008", title: "J-PAKE", text: "Balanced PAKE with Schnorr zero-knowledge proofs (Hao, Ryan)." },
+  { year: "2013", title: "Snowden revelations", text: "Mass recording of traffic: forward secrecy matters because recorded sessions can be decrypted after a later key compromise." },
+]} />
+
+Design lessons:
+
+1. **Explicit names**: if the meaning of a message depends on who sent it or for whom it is meant, put the identifiers inside the cryptographic protection.
+2. **Explicit freshness**: every message a party relies on must contain something fresh *for that party* (its own nonce, or a timestamp it can check).
+3. **Distinguish messages**: different messages must not be confusable (type tags, different field order, direction). This stops reflection and interleaving.
+4. **Don't be an oracle**: never decrypt-and-return or sign data fully controlled by someone else.
+5. **Bind key to identities and run**: KDF context, signatures over the exchanged key material.
+6. **One key, one purpose**, and session keys derived from master keys.
+7. **State the goals and assumptions** (which properties: aliveness, key authentication, confirmation, FS…), so that a protocol is not used for something it was not designed for.
+8. **Use standardized, long-scrutinized protocols.** Even expert designs had flaws found years later (Needham–Schroeder public key was broken after 17 years).
+
+<Callout type="exam" title="Template for 'find the attack and fix it'">
+
+1. Name the attack (replay / reflection / interleaving / MITM / oracle / forced delay / key control).
+2. Give the **trace** in 2–4 lines with message numbers and who impersonates whom (e.g. "M(B) → A").
+3. State the **consequence** (A accepts M as B, or key known to M).
+4. Give a **minimal fix**: add $r_B$ / $t_A$ inside the encryption, add "B" inside, add a signature over both DH values, include an own nonce, use a one-way function of the plaintext.
+
+Short and specific earns the points. Long general essays do not.
+
+</Callout>
+
+<KeyPoints>
+
+- Protocol flaws are subtle and often found years later. Use standardized protocols.
+- The checklist: names, freshness, distinct messages, no oracle, bind keys to IDs, separate keys, explicit goals.
+
+</KeyPoints>
+
+<Quiz ids={["protocols-36", "protocols-22"]} />
+
+## Exam cheat sheet
+
+**Definitions**
+- *Protocol*: a multi-party algorithm with precise steps to achieve an objective. Goals: confidentiality, origin authentication, entity authentication, integrity, key establishment, non-repudiation.
+- *Unilateral / mutual entity authentication*: one or both parties get assurance that the other was active in this run. Mutual must happen in one integrated process.
+- *Key establishment*: a shared secret becomes available for later use. *Transport*: one party chooses the key and sends it protected. *Agreement*: both contribute, and ideally no one predetermines the key. *KEM*: transport that generates the key itself.
+- *Implicit key authentication*: only the intended partner could know the key. *Key confirmation*: the partner does know it. *Explicit key authentication* = both. *Key receipt indication*: the key arrived.
+- *PFS*: a long-term key leak does not expose past session keys. *Known-key resistance*: a past session key does not help a passive attacker with future keys or an active attacker with impersonation. *PCS*: security recovers after a full state compromise.
+- *Fresh key*: not intentionally reused. *Good key*: random, unpredictable, known only to authorized parties, (fresh).
+- *ZK proof of knowledge*: completeness, soundness, zero knowledge (simulatable transcript). Moves: witness, challenge, response.
+
+**Why session keys (4 reasons, slide)**: limit ciphertext for cryptanalysis. Limit the exposure window after compromise. Avoid storing many keys (create on demand). Independence across sessions and applications. Plus public-key operations are slow, hence hybrid encryption.
+
+**Freshness (TVPs)**
+
+| | Random nonce | Timestamp | Sequence number |
+|---|---|---|---|
+| Messages | ≥ 2 (challenge first) | 1 | 1 |
+| Needs | Unpredictable RNG | Secure synchronized clocks, window | Per-peer state, reset policy |
+| Attack | Repeat or predict $r_B$ | Replay within window, clock change | Counter reset or desync |
+
+**Protocols to know (slide notation)**
+- Symmetric (ISO/IEC 9798-2): $E_K(t_A, \text{"B"})$. $r_B$, then $E_K(r_B, \text{"B"})$. Mutual: $r_B$, then $E_K(r_A, r_B, \text{"B"})$, then $E_K(r_B, r_A)$. MAC version: $r_B$, then $r_A, \mathrm{MAC}_K(r_A, r_B, \text{"B"})$, then $\mathrm{MAC}_K(r_B, r_A, \text{"A"})$.
+- Public key: $h(r), \text{"B"}, P_A(r, \text{"B"})$, answered by $r$ ($h(r)$ stops the decryption oracle). $\mathrm{cert}_A, t_A, \text{"B"}, S_A(t_A, \text{"B"})$. $r_B$, then $\mathrm{cert}_A, r_A, \text{"B"}, S_A(r_A, r_B, \text{"B"})$ ($r_A$ against chosen text). Mutual adds $\mathrm{cert}_B, \text{"A"}, S_B(r_B, r_A, \text{"A"})$.
+- Key transport (symmetric): $E_K(r_A, t_A, \text{"B"})$. $n_B$, then $E_K(r_A, n_B, \text{"B"})$. Derive $W = E_K(r_A)$. AKEP2: $r_A$; then $(B, A, r_A, r_B), h_K(\cdot)$; then $(A, r_B), h_K(\cdot)$; $W = h'_{K'}(r_B)$.
+- Shamir no-key: $E_{K_A}(X)$, $E_{K_B}(E_{K_A}(X))$, $E_{K_B}(X)$. Needs a commutative cipher (not XOR, which leaks $X$). MITM possible.
+- Asymmetric transport: $P_B(S_A(B, k, t_A))$ (message recovery). $P_B(k, t_A), S_A(B, k, t_A)$ (appendix). $t_A, P_B(A, k), S_A(B, t_A, P_B(A, k))$. Pivotal envelope: sign then encrypt.
+- X.509 two-pass: $\mathrm{cert}_A, D_A, S_A(D_A)$ and $\mathrm{cert}_B, D_B, S_B(D_B)$, with $D_A = (t_A, r_A, B, P_B(k_1))$.
+- DH: $\alpha^x$, $\alpha^y$, $K = \alpha^{xy} \bmod p$. MITM: Eve gets $\alpha^{xy'}$ and $\alpha^{x'y}$.
+- STS: $g^a$. Then $g^b, E_K(\mathrm{cert}_B, S_B(g^b, g^a))$. Then $E_K(\mathrm{cert}_A, S_A(g^a, g^b))$. Gives mutual authentication, key confirmation, FS.
+- Kerberos: (1) A, B, $n_A$. (2) $\mathrm{ticket}_B = E_{K_{BT}}(k, A, L)$, $E_{K_{AT}}(k, n_A, L, B)$. (3) $\mathrm{ticket}_B$, $E_k(A, T_A)$. (4) $E_k(T_A)$. AS issues the TGT, TGS issues service tickets. Needs clocks. No FS. T knows all keys.
+- COMSET: $r_B, P_A(r_B, r_A, K_B)$, answered by $r_A$. R-COMSET: interleaving, A acts as a decryption oracle (leaks $r_{2B}$). RRC and Helsinki fix it with role marks and nonce binding. NS-PK: $P_B(K_A, A)$, $P_A(K_A, K_B)$, $P_B(K_B)$. Keep session keys or their hashes to detect replay. Lowe's fix: $B$ in message 2.
+- EKE: $E_P(V_A)$, $E_P(E_{V_A}(K))$, then $E_K(R_A)$, $E_K(R_A, R_B)$, $E_K(R_B)$. DHEKE: $E_P(\alpha^x \bmod \beta)$, $E_P(\alpha^y \bmod \beta), E_K(R_B)$, $E_K(R_A, R_B)$, $E_K(R_A)$. Resists offline guessing, not online guessing.
+- Non-repudiation: origin $\mathrm{cert}_A, E_B(m), S_A(A, B, m)$ is easy. Receipt $S_B(A, B, m)$ is tricky (B can claim "corrupted"), so it needs a TTP.
+
+**Attack → fix**
+
+| Attack | Fix |
+|---|---|
+| Replay | Nonce, timestamp or counter inside the protected part. Remember used timestamps within the window. |
+| Clock change | Authenticated time, small window, or nonces instead |
+| Reflection | Identity or direction inside the MAC or encryption, unidirectional keys |
+| Interleaving | Asymmetric message formats, type tags, nonces binding messages, IDs |
+| Oracle (chosen text) | Own nonce $r_A$ in signed data, witness $h(r)$, return $h(\text{plaintext})$ |
+| MITM | Authenticate the exchange (signatures plus certificates, password PAKE, PSK) |
+| Forced delay | Timestamps or expiry |
+| Key control | Commitments. One-way function of the parts, not XOR. |
+| Small subgroup | Validate public values ($d^q = 1$, point validation) |
+| Unknown key-share | IDs in the KDF or signed data |
+
+**Forward secrecy**: no for RSA transport, Kerberos, password-wrapped keys, static DH, KAS2. Yes for ephemeral DH, STS, ephemeral key pairs (deleted).
+
+**Public-key distribution**: announcement (forgery), directory (tampering), authority (on-line bottleneck), certificates (off-line CA). CRL (slow, DoS, peak load of about 150 GB/s for 10M × 1 MB per minute), delta and segmented CRLs, OCSP (good/revoked/unknown). Conservative vs liberal reliance. PGP web of trust. ID-based systems need a TTP for private keys. ISO/IEC 11770 parts 1–6. 11770-3: 11 agreement, 6 secret transport, 2 + 1 public transport.
+
+**Numbers**: 128-bit nonce, repeats after about $2^{64}$ draws (birthday). Key control on $s$ bits takes about $2^s$ trials. Fiat–Shamir with $t$ rounds gives cheating probability $2^{-t}$. Pairwise keys for $n$ users: $n(n-1)/2$. With a KDC: $n$ master keys.

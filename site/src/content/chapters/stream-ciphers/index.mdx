@@ -1,0 +1,1131 @@
+A **stream cipher** encrypts data symbol by symbol (bit, byte or 32-bit word) by XORing it with a **keystream**: a long, random-looking sequence that both parties can generate from a short shared secret key and a public initialization vector. The idea comes straight from the one-time pad. The one-time pad is perfectly secure but needs a key as long as the message. A stream cipher replaces the truly random pad with a *pseudorandom* one, so a 128-bit key can protect gigabytes. The price is that security becomes *computational*: it holds only against attackers with limited computing power. Stream ciphers are fast and small in hardware. Decryption does not spread errors, which suits radio links. They protect GSM and LTE phone calls, Wi-Fi (historically), TLS, SSH and WireGuard. Their history is also a long list of failures: keystream reuse, malleability, linear structure, statistical biases. This chapter goes from the one-time pad to LFSRs, A5/1, RC4 and WEP, the eSTREAM ciphers and the modern standard ChaCha20-Poly1305.
+
+## Stream vs block ciphers
+
+A **block cipher** (AES, DES) is a keyed *permutation* of fixed-size blocks: 128 bits go in and 128 bits come out, and every output bit depends on every input bit. A **stream cipher** is a keyed *pseudorandom generator*: it outputs keystream, and the plaintext is only XORed onto it. Each plaintext bit therefore affects exactly one ciphertext bit.
+
+The lecture summarises the stream-cipher profile like this:
+
+- **Vernam-like**: the keystream (a "Vernam key") is generated deterministically from a small key $K$.
+- **Security comes mainly from confusion and only weakly from diffusion.** *Confusion* hides how the key influences the ciphertext: each keystream bit is a complicated, nonlinear function of the key. *Diffusion* spreads each plaintext bit over many ciphertext bits. A stream cipher has essentially no diffusion: flipping one plaintext bit flips exactly one ciphertext bit.
+- **Granularity**: the output is a bit, a byte or a word.
+- **Performance**: typically faster than block ciphers, with lean software and low latency.
+- **Hardware**: small, low-power and high-throughput.
+- **Use cases**: high-speed links, lightweight designs, constrained hardware and limited memory.
+
+<Compare title="Stream cipher vs block cipher" left="Stream cipher" right="Block cipher" rows={[
+  ["Core object", "Keyed pseudorandom generator: $(K, IV) \\mapsto$ keystream", "Keyed permutation $E_K: \\{0,1\\}^n \\to \\{0,1\\}^n$"],
+  ["Encryption", "$C = P \\oplus KS$ (encryption = decryption)", "$C = E_K(P)$, decryption needs $D_K$"],
+  ["Unit", "Bit / byte / word", "Fixed block (64 or 128 bits)"],
+  ["Diffusion", "Weak: 1 PT bit affects 1 CT bit", "Strong: 1 bit affects the whole block (avalanche)"],
+  ["Padding", "Not needed", "Needed in ECB/CBC"],
+  ["Error propagation", "None (synchronous)", "Depends on the mode (CBC: 1 block + 1 bit)"],
+  ["Main pitfall", "Keystream (key, IV) reuse; malleability", "Pattern leakage (ECB), IV misuse, padding oracles"],
+  ["Typical use", "Radio links, constrained HW, fast SW (ChaCha20)", "General purpose; also used *as* a stream cipher (CTR, OFB, CFB)"],
+]} />
+
+<KeyPoints>
+
+- Stream cipher = pseudorandom keystream XORed with plaintext; the security rests on the unpredictability of the keystream.
+- It gives confusion (key to keystream is nonlinear) but almost no diffusion (1 PT bit affects 1 CT bit).
+- It is fast and small, needs no padding, and decryption has no error propagation.
+
+</KeyPoints>
+
+## One-time pad and perfect secrecy
+
+### The Vernam cipher / one-time pad
+
+Alice and Bob share a key $K$ chosen **uniformly at random** with the same length $\ell$ as the message, and they use it **only once**. Encryption and decryption are both XOR (addition modulo 2):
+
+$$
+C = P \oplus K, \qquad P = C \oplus K = (P \oplus K) \oplus K = P.
+$$
+
+<Definition term="One-time pad (Vernam cipher)">
+
+A cipher with $C = P \oplus K$, where the key $K$ is truly random (for example from a TRNG), exactly as long as the plaintext, and never reused. Variant for letters: add the key mod 26 to encrypt and subtract it mod 26 to decrypt.
+
+</Definition>
+
+**Why it works (lecture principle).** XOR with a fair random bit destroys every statistical property: "non-random ⊕ random = random". Suppose a plaintext bit is 1 with any probability $a$, and the key bit is 1 with probability $0.5$. Then
+
+$$
+\Pr[C = 1] = 0.5\,(1-a) + 0.5\,a = 0.5 .
+$$
+
+The lecture illustrates this with a smiley image: XORed with a random image, it becomes pure noise.
+
+<XorPlayground />
+
+### Perfect secrecy
+
+<Definition term="Perfect secrecy">
+
+A cryptosystem has perfect secrecy if the ciphertext gives **no information** about the plaintext, even to an adversary with **unlimited computing power**. In information-theoretic terms (Shannon): $H(P \mid C) = H(P)$. Equivalently, $\Pr[P = p \mid C = c] = \Pr[P = p]$ for all $p, c$.
+
+</Definition>
+
+**Intuition for the proof (Shannon 1949).** Fix any ciphertext $C$. For *every* candidate plaintext $P$ there is exactly one key $K = C \oplus P$ that maps $P$ to $C$. All keys are equally likely, so all plaintexts remain equally likely after seeing $C$. Trying all $2^\ell$ keys gives all $2^\ell$ plaintexts, so brute force teaches the attacker nothing.
+
+<Formula title="Shannon's bound for perfect secrecy">
+
+$$
+H(K) \ge H(P)
+$$
+
+Any perfectly secret system needs at least as much key entropy as the plaintext has. For uniformly random $\ell$-bit plaintexts, $H(P) = \ell$, so the key must have at least $\ell$ random bits. The one-time pad is optimal: you cannot do better.
+
+</Formula>
+
+<Deep title="Proof sketch of the two theorems (Handbook §2.5)">
+
+**OTP is perfectly secret.** For every pair $(P, C)$ the key is determined: $K = P \oplus C$. So $\Pr(C \mid P) = \Pr(K) = 2^{-\ell}$ and $\Pr(P \mid C) = 2^{-\ell}$ for every pair, whatever the plaintext distribution. So $P$ and $C$ are independent: $H(P, C) = H(P) + H(C)$. The chain rule gives $H(P, C) = H(P \mid C) + H(C)$. Subtracting the two gives $H(P \mid C) = H(P)$.
+
+**$H(K) \ge H(P)$.** From perfect secrecy, $H(P) = H(P \mid C) \le H(P, K \mid C) = H(K \mid C) + H(P \mid K, C)$. The last term is 0, because key and ciphertext determine the plaintext. Then $H(K \mid C) \le H(K)$, so $H(P) \le H(K)$.
+
+**Puzzle (Exercise 2.1).** Half the key bits are 0, so half the ciphertext bits equal the plaintext bits. This does not contradict perfect secrecy: the attacker does not know *which* half.
+
+</Deep>
+
+### Why the OTP is impractical
+
+- **Key length.** The key is as long as the message. A 1 GB message needs a 1 GB key, agreed in advance (for example by courier). The problem of confidentiality is only *shifted* to key distribution.
+- **One-time use.** The key must never be reused (see two-time pad below).
+- **The key must be truly random.** A pseudorandom key turns the OTP into a stream cipher with only computational security.
+- **Length leaks.** Even the OTP reveals the **length** of the plaintext. Padding all messages to a maximum length is often too costly.
+- **No integrity.** The OTP is malleable: flipping a ciphertext bit flips the plaintext bit.
+
+<Callout type="history" title="OTP in the real world: red telephone and Venona">
+
+The OTP was used by spies and diplomats. Until the late 1980s the Washington–Moscow "red telephone" link was secured with a one-time pad. In the **Venona** project (from 1943), US cryptanalysts attacked Soviet OTP traffic. Under production time pressure the Soviets had **duplicated pads**, so some pages encrypted two messages. This is keystream reuse. About 3,000 of 25,000 messages were (partially) decrypted between 1943 and 1980; the work was made public in 1995. Lesson: a perfectly secure cipher is broken by misuse.
+
+</Callout>
+
+<Callout type="exam" title="Typical exam question">
+
+*"Why is the OTP perfectly secure, and why is it not used in practice?"* Answer in two parts:
+
+1. **Why secure:** the key is uniformly random, as long as the message and used once. So every plaintext is equally consistent with the ciphertext ($K = C \oplus P$ exists for every $P$), and $H(P \mid C) = H(P)$.
+2. **Why not used:** the key is as long as the message (Shannon: $H(K) \ge H(P)$), has to be distributed securely in advance, can never be reused, and must be truly random.
+
+</Callout>
+
+<KeyPoints>
+
+- OTP: $C = P \oplus K$, with $K$ truly random, $|K| = |P|$, used once. This gives perfect secrecy, even against unbounded attackers.
+- Perfect secrecy: $H(P \mid C) = H(P)$. Shannon: perfect secrecy requires $H(K) \ge H(P)$.
+- "non-random ⊕ random = random": $\Pr[C=1] = 0.5$ for any plaintext distribution.
+- The OTP still leaks the length and gives no integrity. Reusing the pad breaks it (Venona).
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-01", "stream-ciphers-02", "stream-ciphers-41"]} />
+
+## From OTP to stream cipher
+
+### Pseudorandom bit generator
+
+A stream cipher replaces the long random pad with a keystream computed from a short key.
+
+<Definition term="Pseudorandom bit generator (PRBG)">
+
+A deterministic mapping $KS = f(K)$ that stretches a secret key $K$ of $k$ bits into a keystream of $\ell > k$ bits. To an adversary with **limited computational power** who does not know $K$, the keystream $KS$ must look like a random $\ell$-bit string.
+
+</Definition>
+
+Encryption is then $C = P \oplus KS$ and decryption is $P = C \oplus KS$. Perfect secrecy is lost, because there are only $2^k$ possible keystreams. **Exhaustive key search** therefore always works in principle: decrypt with all $2^k$ keys and keep the one that gives a meaningful plaintext (redundancy such as ASCII with MSB 0, or natural language). Security is now **computational**: it rests on $2^k$ being infeasible.
+
+### IVs and the tweakable PRBG
+
+A single PRBG gives one keystream per key. To encrypt *many* messages under one key, we must never reuse keystream. There are two options:
+
+1. Derive a fresh key per message from a master key. This is robust but costly.
+2. Use one long keystream and give each message a different part of it. This needs perfect synchronization: if a ciphertext is lost, the receiver no longer knows where in the keystream it is.
+
+Modern stream ciphers therefore take a second, **public** input: the **initialization vector (IV)**, also called a **nonce** ("number used once").
+
+<Definition term="Tweakable PRBG (tPRBG)">
+
+A mapping $KS = f(K, IV)$ that takes a secret $k$-bit key, a public $v$-bit IV and a length $\ell$, and outputs $\ell$ keystream bits. For the same key and adversarially chosen IVs, the keystreams must look like **independent** random strings. Each keystream must be **unpredictable** even when the keystreams for other IVs are known.
+
+</Definition>
+
+<Definition term="Synchronous (additive) stream cipher">
+
+A tPRBG with key $K$. For each plaintext select a fresh IV and compute $C = P \oplus f(K, IV)$. The IV is usually sent in clear with the ciphertext, or derived from the application (frame or packet number).
+
+</Definition>
+
+<Definition term="IV / nonce (stream ciphers)">
+
+A public per-message input that makes the keystream different for each message under the same key. The requirement is **uniqueness**, not secrecy: a pair (key, IV) must **never repeat**. For CBC/CFB the IV must additionally be *unpredictable*. For stream ciphers, CTR and OFB, *unique* is what matters.
+
+</Definition>
+
+<Compare title="PRNG vs Vernam vs stream cipher (lecture slide)" left="Vernam (OTP)" right="Stream cipher" rows={[
+  ["Keystream source", "$\\text{TRNG}()$: truly random", "$\\text{PRNG}(K, IV)$: deterministic from key and IV"],
+  ["Encryption", "$E(PT, K) = PT \\oplus \\text{TRNG}()$", "$E(PT, K) = PT \\oplus \\text{PRNG}(K, IV)$"],
+  ["Key length", "= message length", "Short (128–256 bits)"],
+  ["Security", "Perfect secrecy (information-theoretic)", "Computational"],
+  ["Relation to PRNG", "–", "A PRNG(seed) whose seed = secret key + public IV"],
+]} />
+
+### The finite-state-machine model
+
+Almost all stream ciphers are iterated **finite state machines** with an internal state $S$ of $m$ bits and three functions:
+
+- **Initialization function** $f_I$: loads the key and the IV into the state, then usually "warms up" the state with many blank rounds whose output is discarded (A5/1: 100 clocks, Trivium: 1152, Grain-128: 256).
+- **State update function** $f_U$: moves the state forward one step.
+- **Output function** $f_O$: produces the next keystream symbol $KS_j$ from the state.
+
+The key must enter at least one of these functions. In many ciphers (LFSR-based, RC4, Trivium, A5/1) it enters **only $f_I$**. ChaCha, Salsa20 and the block cipher modes CTR, OFB and CFB use the key in every block.
+
+```mermaid
+flowchart LR
+  K["Key K"] --> FI["f_I: init"]
+  IV["IV / nonce"] --> FI
+  FI --> S["State S (m bits)"]
+  S --> FU["f_U: update"]
+  FU --> S
+  S --> FO["f_O: output"]
+  FO --> KS["keystream KS_j"]
+  KS --> X(("XOR"))
+  P["plaintext P_j"] --> X
+  X --> C["ciphertext C_j"]
+```
+
+### Period and state size
+
+The state is finite and the update is deterministic, so the state sequence must eventually **repeat**. The trajectory has the shape of the letter ρ: a **tail** of length $\tau$, then a **cycle** of period $p$. Repeating keystream means keystream reuse, so the period must be huge. There are two design strategies:
+
+1. A **simple update with a guaranteed period**: a counter (period $2^m$) or a maximum-length LFSR (period $2^m - 1$).
+2. A **complex update** that behaves like a random mapping or a random permutation.
+
+<Formula title="Random mapping vs random permutation (Handbook)">
+
+**Random mapping** on $m$-bit states: expected tail length and cycle length are both $\sqrt{\pi/8}\cdot 2^{m/2}$, much smaller than $2^m$. For at most a probability $\alpha$ of a repetition within $\ell$ outputs, you need
+
+$$
+m \ge 2\log_2 \ell - \log_2 \alpha - 1 .
+$$
+
+Example: $\ell = 2^{40}$ and $\alpha = 10^{-9}$ give $m \ge 80 + 29.9 - 1 \approx 109$ bits.
+
+**Random permutation**: the functional graph has only cycles. The expected longest cycle is $\approx 0.62433\cdot 2^m$, and a random state lies on a cycle shorter than $i$ with probability $i/2^m$. Caveat: if both $f_U$ and $f_O$ are permutations (for example CTR mode), the output has *no repetitions* for a long time. A truly random sequence would show repeats after about $2^{m/2}$ outputs (birthday bound). So the output becomes distinguishable after about $2^{m/2}$ blocks. Rule: keep the keystream length per key at most $\sqrt{\alpha}\cdot 2^{(m+1)/2}$.
+
+</Formula>
+
+<KeyPoints>
+
+- PRBG: short key to long pseudorandom keystream. It gives computational security only, because brute force over $2^k$ keys always works.
+- tPRBG / synchronous stream cipher: $C = P \oplus f(K, IV)$. The IV (nonce) is public and must be unique per key.
+- FSM model: $f_I$ (init + warm-up), $f_U$ (update), $f_O$ (output). The key often enters only $f_I$.
+- A finite state means the keystream is eventually periodic, so the state must be large (birthday bound $2^{m/2}$ for random mappings).
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-18", "stream-ciphers-36", "stream-ciphers-54"]} />
+
+## Keystream reuse and malleability
+
+### The two-time pad
+
+This is the single most important rule for stream ciphers. **Never encrypt two messages with the same keystream**, which means never reuse a (key, nonce) pair. If you do, the keystream cancels out:
+
+<Formula title="Keystream elimination">
+
+$$
+C_1 \oplus C_2 = (P_1 \oplus KS) \oplus (P_2 \oplus KS) = P_1 \oplus P_2
+$$
+
+The attacker learns the XOR of the two plaintexts **without knowing the key**. If one plaintext is known, the other follows: $P_2 = C_1 \oplus C_2 \oplus P_1$. The keystream itself also follows: $KS = C_1 \oplus P_1$.
+
+</Formula>
+
+Why is $P_1 \oplus P_2$ exploitable? Natural data has redundancy:
+
+- **Guessing plaintext fragments ("crib dragging").** Slide a guessed word such as " the " along $P_1 \oplus P_2$. Where the guess is right, the result is readable text of the other message.
+- **Known plaintext and statistics.** Protocol headers, file formats and language statistics make it possible to recover both messages. The lecture shows two images XORed with the same keystream: XORing the two ciphertexts reveals both the smiley and the "SEND CASH" text.
+
+The Handbook calls this **transmission in depth**. Without key reuse, $C \oplus C'$ equals $(P \oplus P') \oplus (K \oplus K')$, which is again OTP-encrypted with the random key $K \oplus K'$, so nothing leaks.
+
+**Redundant keystream.** The same problem appears if the keystream itself repeats internally ("abc abc abc …"), for example because the period is too short. Any two segments XORed by the same keystream part leak their plaintext XOR.
+
+<XorPlayground />
+
+<Callout type="danger" title="Rule">
+
+**Unique (key, nonce) pair for every message.** The nonce does not need to be secret or random, but it must never repeat under the same key. If you cannot guarantee uniqueness, use a fresh key.
+
+</Callout>
+
+### Choosing IVs
+
+There are three ways to choose IVs (Handbook):
+
+1. **Counter.** Start at 0 and increment per message. This needs state. It is non-trivial with several machines sharing a key, or with VMs that reboot or are restored from snapshots.
+2. **Random.** This needs a good RNG. The birthday bound limits the number of messages.
+3. **Derived from the application.** For example a frame or packet number, or a storage address. If the counter resets, a **new key** is needed.
+
+<Formula title="Random IVs: how many messages per key?">
+
+With random $v$-bit IVs and a collision probability of at most $\alpha$, the number of messages is
+
+$$
+t \approx \sqrt{\alpha}\cdot\sqrt{2\cdot 2^v} = \sqrt{\alpha}\cdot 2^{(v+1)/2}.
+$$
+
+**Worked example:** $v = 64$ and $\alpha = 10^{-9}$ give $t \approx 3.16\cdot10^{-5} \cdot 2^{32.5} \approx 192\,076$ messages. That is far too few, so **IVs of at least 128 bits** are recommended for random IVs.
+
+</Formula>
+
+<BirthdayCalculator />
+
+### Malleability: bit flipping
+
+A synchronous stream cipher provides **confidentiality only**. An attacker who flips ciphertext bits flips exactly the same plaintext bits:
+
+$$
+C' = C \oplus \Delta \;\Rightarrow\; P' = C' \oplus KS = P \oplus \Delta .
+$$
+
+The attacker needs no key, only a guess of the plaintext structure. Example: the plaintext is known to contain `PAY 100 EUR` at a known position. XORing $\Delta = \texttt{"1"} \oplus \texttt{"9"}$ into that byte changes it to `PAY 900 EUR`.
+
+<Definition term="Malleability">
+
+A cipher is malleable if an attacker can transform a ciphertext into another valid ciphertext whose plaintext is related in a controlled way (for stream ciphers: $P \oplus \Delta$ for any chosen $\Delta$), without knowing the key.
+
+</Definition>
+
+The fix is to **add authentication**: a MAC (encrypt-then-MAC) or an AEAD mode such as ChaCha20-Poly1305 or AES-GCM. A non-cryptographic checksum such as CRC-32 is **not** enough. CRC is linear, so the attacker can also fix the checksum (WEP, below).
+
+<Callout type="exam" title="Exam trap">
+
+"A stream cipher bit flip affects only one plaintext bit" sounds like an advantage, and it is one against *noise* (no error propagation). Against an *active attacker* it is a weakness: it gives precise, predictable plaintext manipulation. Always say: **no error propagation, but malleable, so add a MAC or use AEAD.**
+
+</Callout>
+
+<KeyPoints>
+
+- Same keystream twice: $C_1 \oplus C_2 = P_1 \oplus P_2$. Plaintexts are then recovered from redundancy, known fragments and statistics.
+- A repeating (redundant) keystream within one message has the same effect.
+- Unique (K, nonce), not secret. Random IVs need at least 128 bits ($v = 64$ allows only about 192k messages at $\alpha = 10^{-9}$).
+- Malleability: $C \oplus \Delta$ decrypts to $P \oplus \Delta$. Fix with a MAC or AEAD, never with CRC.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-03", "stream-ciphers-17", "stream-ciphers-40", "stream-ciphers-43"]} />
+
+## Synchronous vs self-synchronizing
+
+### Synchronous stream ciphers
+
+In a **synchronous** stream cipher the keystream depends only on (K, IV) and the position. It is **independent of plaintext and ciphertext**. Almost all stream ciphers are synchronous: RC4, A5/1, Trivium, ChaCha20, and AES in CTR or OFB mode.
+
+Properties (lecture):
+
+- **Sender and receiver must stay synchronized.** If packets are lost, injected or reordered, the receiver uses the wrong keystream position, and **all following plaintext is wrong** until resynchronization (for example with a new IV per packet).
+- **A ciphertext bit flip flips only that plaintext bit.** There is no error propagation. This is good for noisy radio channels: the Handbook notes that stream ciphers suit wireless links because decryption does not propagate errors.
+- **No authenticity.** You must add a MAC or AE.
+
+### Self-synchronizing stream ciphers
+
+In a **self-synchronizing** (asynchronous) stream cipher, the keystream depends on the **previous $n$ ciphertext bits**. After a bit is lost or inserted, the receiver's state is again correct once $n$ correct ciphertext bits have arrived, so it resynchronizes automatically.
+
+<Definition term="Self-synchronizing stream cipher">
+
+A stream cipher whose state consists of the last $m$ ciphertext bits: $C_i = P_i \oplus F_K(C_{i-m}, \dots, C_{i-1})$. Decryption computes the same function: $P_i = C_i \oplus F_K(C_{i-m}, \dots, C_{i-1})$. Lost bits are recovered automatically after $m$ bits. A flipped bit flips the corresponding plaintext bit and garbles the next $m$ bits.
+
+</Definition>
+
+According to the lecture, the **only practical self-synchronizing cipher is CFB mode** of a block cipher:
+
+- It automatically resynchronizes after at most 128 bits (one AES block of ciphertext).
+- **Error propagation:** one ciphertext error corrupts $n$ plaintext symbols (lecture):
+  - CFB-1 (1-bit feedback, 128-bit block): **128 PT bits** corrupted
+  - CFB-8 (8-bit feedback): **16 PT bytes** corrupted
+  - CFB-128 (full-block feedback): **1 PT block (16 bytes)** corrupted
+- Slower start-up and weaker margins.
+
+<Callout type="note" title="Precise counting (block-cipher lecture)">
+
+The block-cipher deck states it more precisely: an error in $C_i$ causes a **bit flip** in $P_i$ (the same position), *plus* the next $\lceil n/s \rceil$ segments are **garbled**, after which CFB self-synchronizes. For CFB-8 with AES that is the flipped byte plus 16 garbled bytes. The "16 bytes" on the stream slide counts the garbled segments. At the exam, state which count you mean.
+
+</Callout>
+
+```mermaid
+flowchart LR
+  SR["shift register: last n CT bits"] --> E["E_K"]
+  E --> SEL["take s bits"]
+  SEL --> X(("XOR"))
+  P["P_i (s bits)"] --> X
+  X --> C["C_i"]
+  C --> SR
+```
+
+<Compare title="Synchronous vs self-synchronizing stream cipher" left="Synchronous" right="Self-synchronizing" rows={[
+  ["Keystream depends on", "Key, IV, position only (independent of PT/CT)", "Key + previous $n$ ciphertext bits"],
+  ["Examples", "RC4, A5/1, Trivium, ChaCha20, CTR, OFB", "CFB mode (the only practical one)"],
+  ["Bit flip in CT", "Only that PT bit flips (no propagation)", "That PT bit flips **and** the next $n$ bits are garbled (limited propagation)"],
+  ["Lost / inserted bit", "Desynchronization: all following PT wrong", "Auto-resync after $n$ bits (≤ 128 bits for AES)"],
+  ["Precomputation of keystream", "Possible (CTR, OFB)", "Impossible (needs ciphertext)"],
+  ["Integrity", "None, malleable", "None (bit flips are still controllable in the first segment)"],
+]} />
+
+### Block cipher modes as stream ciphers
+
+The lecture classifies three block-cipher modes as stream ciphers. In all three, only the encryption function $E_K$ is used, never $D_K$, and no padding is needed.
+
+<Formula title="Stream modes (block-cipher lecture)">
+
+- **CFB:** $C_i = P_i \oplus E_K(C_{i-1})$, $C_0 = IV$ (self-synchronizing; IV must be unpredictable)
+- **OFB:** $O_i = E_K(O_{i-1})$, $O_0 = IV$, $C_i = P_i \oplus O_i$ (synchronous, Vernam-style; IV unique)
+- **CTR:** $O_i = E_K(\text{nonce} \,\|\, i)$, $C_i = P_i \oplus O_i$ (synchronous; (K, nonce‖counter) unique)
+
+</Formula>
+
+<Compare title="OFB vs CTR" left="OFB" right="CTR" rows={[
+  ["Keystream", "Iterate $E_K$ on previous output", "Encrypt nonce ‖ counter"],
+  ["Parallel / random access", "No (sequential chain)", "Yes: parallel enc & dec, random access"],
+  ["Precomputable", "Yes", "Yes"],
+  ["Cycle risk", "Only full-block feedback is safe; $s < n$ gives short cycles (Davies–Parkin)", "Counter never repeats within $2^{\\text{counter bits}}$ blocks"],
+  ["Error behaviour", "Bit flip affects the same bit; lost bit means desync", "Bit flip affects the same bit"],
+  ["IV/nonce reuse", "Same keystream: $C_1 \\oplus C_2 = P_1 \\oplus P_2$", "Same"],
+]} />
+
+<Callout type="warning" title="CTR is not for disk encryption">
+
+Rewriting a disk sector with the same key and sector-number-derived nonce reuses keystream. Old and new ciphertext then XOR to $P_{old} \oplus P_{new}$. Disk encryption uses **XTS** instead.
+
+</Callout>
+
+<KeyPoints>
+
+- Synchronous: keystream independent of PT/CT. No error propagation, but loss or insertion desynchronizes. Almost all ciphers are synchronous.
+- Self-synchronizing: keystream from the previous $n$ CT bits. Auto-resync, limited error propagation. In practice only CFB.
+- CFB-1 / CFB-8 / CFB-128 with AES: an error corrupts 128 bits / 16 bytes / 1 block (plus a bit flip in the erroneous segment).
+- OFB, CTR and CFB turn a block cipher into a stream cipher. OFB/CTR (K, IV) reuse gives $C_1 \oplus C_2 = P_1 \oplus P_2$.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-04", "stream-ciphers-05", "stream-ciphers-22", "stream-ciphers-42"]} />
+
+## Types of stream ciphers
+
+The lecture classifies stream ciphers along several axes:
+
+| Axis | Classes | Examples |
+|---|---|---|
+| **Primitive** | LFSR / NLFSR | Trivium, Grain, MICKEY (also A5/1, E0, SNOW 3G) |
+| | Block cipher modes | AES-CTR, OFB, CFB |
+| | ARX (Add–Rotate–XOR) | ChaCha, Salsa20, Rabbit |
+| | Permutation / table based | RC4 (and HC-128) |
+| **Synchronization** | Synchronous | almost all ciphers |
+| | Self-synchronizing | only CFB |
+| **Error propagation** | none (sync) / limited (self-sync) | |
+| **Key use** | key only in the init phase | most designs (RC4, Trivium, A5/1, …) |
+| | key used in every block | ChaCha, Salsa, CTR, OFB, CFB |
+| **Output unit** | bit / byte / word | Trivium (bit), RC4 and Spritz (byte), ChaCha (32-bit words) |
+
+Historical **design principles** (lecture):
+
+- **RC4** (RSA, 1987): permutation-based. A 256-byte array with indices $i, j$, byte-oriented, updated by swaps and lookups.
+- **LFSR-based** (GSM and Bluetooth, 1987–1999):
+  - *irregular clocking*: A5/1 and A5/2 (GSM)
+  - *nonlinear combiner*: E0 (Bluetooth; 4 LFSRs and a Boolean combining function with memory)
+
+<KeyPoints>
+
+- By primitive: LFSR/NLFSR, block cipher modes, ARX, permutation/table based (RC4).
+- By synchronization: synchronous (almost all) vs self-synchronizing (CFB).
+- Output: bit (Trivium), byte (RC4, Spritz), word (ChaCha).
+
+</KeyPoints>
+
+## Linear feedback shift registers
+
+### Shift registers and LFSRs
+
+A **feedback shift register (FSR)** of length $L$ holds $L$ bits. Each clock it shifts by one position, outputs the bit that falls off one end, and inserts a new bit computed by a **feedback function** of the old contents. If the feedback is a XOR of selected bits (the **taps**), it is a **linear** FSR. LFSRs were the workhorse of hardware stream ciphers for decades: one flip-flop per bit and a few XOR gates, very fast. The NSA KW-26 of the 1950s already used them.
+
+<Definition term="Linear feedback shift register (LFSR)">
+
+A register of $L$ bits (stages) whose output sequence $s_0, s_1, \dots$ satisfies a linear recurrence over GF(2):
+
+$$
+s_{t+L} = c_1 s_{t+L-1} \oplus c_2 s_{t+L-2} \oplus \dots \oplus c_L s_t, \qquad c_i \in \{0,1\}.
+$$
+
+The initial state $(s_0, \dots, s_{L-1})$ is the **seed**. Each clock the register outputs $s_t$, shifts, and feeds back the new bit.
+
+</Definition>
+
+<Definition term="Connection polynomial">
+
+For the recurrence above (HAC convention), $C(x) = 1 + c_1 x + c_2 x^2 + \dots + c_L x^L$. The register is written $\langle L, C(x) \rangle$. Some texts use the reciprocal (characteristic) polynomial $x^L C(1/x)$. Both conventions give the same periods: a polynomial is primitive if and only if its reciprocal is.
+
+</Definition>
+
+```mermaid
+flowchart LR
+  S3["s_t+3"] --> S2["s_t+2"]
+  S2 --> S1["s_t+1"]
+  S1 --> S0["s_t"]
+  S0 --> OUT["output s_t"]
+  S1 --> X(("XOR"))
+  S0 --> X
+  X -->|"new s_t+4"| S3
+```
+
+*Fibonacci LFSR for $s_{t+4} = s_{t+1} \oplus s_t$, connection polynomial $C(x) = 1 + x^3 + x^4$.*
+
+### Period and maximum length
+
+- The **all-zero state** maps to itself (a cycle of length 1). So the maximum period of an $L$-bit LFSR is $2^L - 1$, not $2^L$.
+- If $C(x)$ is **primitive** (an irreducible polynomial whose root generates the multiplicative group of GF($2^L$)), then **every nonzero seed** gives the maximum period $2^L - 1$. Such an output is called an **m-sequence** (maximum-length sequence).
+- If $C(x)$ is irreducible but not primitive, every nonzero seed gives the same period, a proper divisor of $2^L - 1$.
+- If $C(x)$ is reducible, the period depends on the seed and can be short.
+- There are $\varphi(2^L - 1)/L$ primitive polynomials of degree $L$. For $L = 4$: $\varphi(15)/4 = 2$, namely $1 + x + x^4$ and $1 + x^3 + x^4$.
+
+<Formula title="LFSR period">
+
+$$
+\text{period} \le 2^L - 1, \qquad \text{with equality for every nonzero seed} \iff C(x)\ \text{primitive (degree } L)
+$$
+
+An m-sequence has good statistics: in one period it has $2^{L-1}$ ones and $2^{L-1}-1$ zeros, and every nonzero $L$-bit pattern occurs exactly once as a window. **Good statistics do not mean security** (see Berlekamp–Massey below).
+
+</Formula>
+
+<Callout type="example" title="Worked example: computing LFSR output">
+
+Recurrence $s_{t+4} = s_{t+1} \oplus s_t$, seed $(s_0, s_1, s_2, s_3) = (1, 0, 0, 0)$.
+
+| $t$ | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| computation | $s_1\oplus s_0$ | $s_2 \oplus s_1$ | $s_3\oplus s_2$ | $s_4\oplus s_3$ | $s_5\oplus s_4$ | $s_6\oplus s_5$ | $s_7 \oplus s_6$ | $s_8\oplus s_7$ | $s_9\oplus s_8$ | $s_{10}\oplus s_9$ | $s_{11}\oplus s_{10}$ |
+| $s_t$ | 1 | 0 | 0 | 1 | 1 | 0 | 1 | 0 | 1 | 1 | 1 |
+
+The full sequence is `1000 1001 1010 111 | 1000 …`. The seed `1000` reappears at $t = 15$, so the **period is 15** $= 2^4 - 1$. This is maximal, because $1 + x^3 + x^4$ is primitive. Check: 8 ones and 7 zeros in one period.
+
+**Contrast 1.** $s_{t+4} = s_{t+2} \oplus s_t$, so $C(x) = 1 + x^2 + x^4 = (1 + x + x^2)^2$, which is reducible. Seed `1000` gives `100010 100010 …` (period **6**). Seed `0110` gives `011 011 …` (period **3**).
+
+**Contrast 2.** $C(x) = 1 + x + x^2 + x^3 + x^4$ is irreducible but not primitive. Every nonzero seed gives period **5** (5 divides 15).
+
+</Callout>
+
+<LfsrSimulator taps={[4,3]} seed="1001" />
+
+Try the simulator: with taps 4 and 3 (a primitive polynomial) every nonzero seed gives period 15. Switch to taps 4 and 2 (the reducible $x^4 + x^2 + 1$, use the Try buttons or the tap checkboxes) and try seeds `1000` and `0110`: the periods are short and depend on the seed.
+
+<LfsrSimulator taps={[5,3]} seed="10000" />
+
+A primitive polynomial of degree 5 gives period $2^5 - 1 = 31$.
+
+### Fibonacci vs Galois form
+
+<Compare title="Fibonacci vs Galois LFSR" left="Fibonacci" right="Galois" rows={[
+  ["Feedback", "XOR of several taps computes **one** new bit, which is shifted in", "The output bit is XORed **into** several stages as it shifts"],
+  ["Hardware", "A chain of XORs (longer critical path)", "XORs computed in parallel (preferred by implementers)"],
+  ["Coefficients", "Taps in one order", "Taps in reverse order"],
+  ["Output", "Same sequences, up to an offset", "Same sequences, up to an offset"],
+]} />
+
+### Linear complexity and Berlekamp–Massey
+
+<Definition term="Linear complexity">
+
+The linear complexity $L(s)$ of a sequence $s$ is the length of the **shortest LFSR** that generates it. A truly random sequence of length $n$ has linear complexity of about $n/2$. An m-sequence from an $L$-bit LFSR has linear complexity exactly $L$, however long its period.
+
+</Definition>
+
+<Definition term="Berlekamp–Massey algorithm">
+
+An efficient algorithm ($O(n^2)$ bit operations for $n$ bits) that, given a sequence, finds its linear complexity and the shortest LFSR (connection polynomial) generating it. For a sequence of linear complexity $L$, **$2L$ consecutive bits** determine the LFSR uniquely.
+
+</Definition>
+
+**Consequence: an LFSR alone is useless as a keystream generator.** Even if the feedback polynomial is secret, $2L$ bits of known plaintext give $2L$ keystream bits. Berlekamp–Massey then recovers the whole LFSR, and with it all future and past keystream. For a 128-bit LFSR that is 256 known bits. A **large linear complexity is necessary** for a keystream generator, but it is **not sufficient** for security.
+
+The Handbook gives the same lesson in linear-algebra form. If $f_U$ and $f_O$ are both linear, every keystream bit is a linear function of the key and IV bits:
+
+$$
+KS_j = \bigoplus_{i} a_i K_i \oplus \bigoplus_i b_i IV_i .
+$$
+
+With $k$ known keystream bits the attacker solves a $k \times k$ linear system by **Gaussian elimination in $O(k^3)$**, which is trivial even for $k = 256$. Therefore **either $f_U$ or $f_O$ must be nonlinear.**
+
+<Callout type="exam" title="Why can't we use a (maximal-length) LFSR directly?">
+
+Its output has a long period ($2^L - 1$) and good statistics, but it is **linear**. From $2L$ known keystream bits, Berlekamp–Massey (or solving linear equations) recovers the feedback and state, so all keystream becomes predictable. Fix: add **nonlinearity**: a filter function, a nonlinear combiner, irregular clocking, or a nonlinear FSR.
+
+</Callout>
+
+<KeyPoints>
+
+- LFSR: $s_{t+L} = \bigoplus c_i s_{t+L-i}$, connection polynomial $C(x) = 1 + c_1x + \dots + c_Lx^L$.
+- Maximum period $2^L - 1$ (the zero state is excluded). Every nonzero seed reaches it if and only if $C(x)$ is primitive. A reducible $C(x)$ gives seed-dependent short periods.
+- Linear complexity = length of the shortest LFSR. Berlekamp–Massey needs $2L$ bits and runs in $O(n^2)$.
+- A purely linear generator is broken by linear algebra ($O(k^3)$), so nonlinearity is mandatory.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-06", "stream-ciphers-07", "stream-ciphers-08", "stream-ciphers-30", "stream-ciphers-46"]} />
+
+## Nonlinear LFSR-based designs
+
+The classic ways to add nonlinearity to LFSRs are a nonlinear **filter**, a nonlinear **combiner**, **irregular clocking**, and **nonlinear feedback** (NLFSR). Modern designs often add a nonlinear **finite state machine** as well.
+
+### Filter generator
+
+<Definition term="Filter generator">
+
+One LFSR (linear $f_U$) whose keystream bit is a **nonlinear Boolean function** of several state bits (nonlinear $f_O$).
+
+</Definition>
+
+**Handbook toy example:** an 80-bit LFSR with update $s_{80}^{new} = s_0 \oplus s_{13} \oplus s_{23} \oplus s_{38} \oplus s_{51} \oplus s_{62} \oplus s_{79}$ and output
+
+$$
+KS_j = s_3 \oplus (s_{25} \cdot s_{79}) \oplus (s_{46} \cdot s_{64}),
+$$
+
+with period $2^{80} - 1$. It uses seven XOR and two AND gates. It resists plain linear algebra. But **algebraic attacks** (linearization: replace each product by a new variable and solve the linear system) and **fast correlation attacks** show that its security is much lower than expected.
+
+### Combination generator
+
+<Definition term="Combination generator (nonlinear combiner)">
+
+Several LFSRs run in parallel, and a nonlinear Boolean function $f$ combines their output bits into one keystream bit.
+
+</Definition>
+
+<Deep title="Example: the Geffe generator and correlation attacks">
+
+The Geffe generator uses three LFSRs $x_1, x_2, x_3$ with $z = x_1 x_2 \oplus (1 \oplus x_2) x_3$: $x_2$ selects between $x_1$ and $x_3$. With pairwise distinct LFSR lengths (primitive polynomials), the linear complexity is $L_1L_2 + L_2L_3 + L_3$, which looks good. But $z = x_1$ holds with probability $3/4$, and so does $z = x_3$. A **correlation attack** (Siegenthaler) therefore attacks each LFSR **separately**: guess the seed of LFSR 1 alone and check its correlation with the keystream. The cost drops from $2^{L_1+L_2+L_3}$ to about $2^{L_1} + 2^{L_2} + 2^{L_3}$, divide and conquer. Combining functions must be **correlation-immune**, and there is a trade-off between correlation immunity and nonlinearity. Real victims of attacks on combiners include GPRS GEA-1/GEA-2 and Bluetooth E0.
+
+</Deep>
+
+### Irregular clocking: A5/1 (GSM)
+
+A5/1 was designed in **1987** to encrypt the radio link between a phone and the base station in **2G GSM**. It was kept secret, leaked in 1994, and was fully reverse-engineered by 1999.
+
+- **64-bit key**, **22-bit IV** (= the frame counter).
+- **64-bit state**: three LFSRs **R1, R2, R3** of lengths **19, 22 and 23** bits (19 + 22 + 23 = 64).
+- **Majority clocking:** each register has one clocking bit (R1[8], R2[10], R3[10]). Compute the majority of the three bits. A register steps only if its clocking bit equals the majority, so **2 or 3 registers step** each cycle. This irregular clocking is the nonlinearity.
+- **Output bit** = XOR of the most significant bit of each register.
+- **Per frame:** 64 + 22 = 86 clocks load the key and the IV, then 100 clocks are discarded, then 228 clocks give 228 keystream bits for one 228-bit frame. That is 414 clocks in total.
+
+```mermaid
+flowchart LR
+  R1["R1: 19 bits"] --> MAJ{"majority of R1_8, R2_10, R3_10"}
+  R2["R2: 22 bits"] --> MAJ
+  R3["R3: 23 bits"] --> MAJ
+  MAJ -->|"step registers that agree"| R1
+  R1 --> X(("XOR of MSBs"))
+  R2 --> X
+  R3 --> X
+  X --> KS["keystream bit"]
+```
+
+**Weaknesses:**
+
+- A 64-bit key and a 64-bit state are too small for exhaustive search, state recovery and time–memory trade-offs. In practice **10 key bits were set to 0**, deliberately weakening it to an effective 54 bits.
+- Encryption is applied **after** error correction coding, so the plaintext has known linear redundancy. This enables ciphertext-only attacks.
+- A simple known-plaintext attack guesses R1 and R2 and then derives R3.
+- **2005**: Barkan and Biham give a ciphertext-only key recovery from about 4 minutes of ciphertext and 10 minutes on a PC. **2009**: the A5/1 Cracking Project publishes **rainbow tables**.
+- **A5/2** (the export variant) is more complex but even easier to break. Note: the slide groups A5/1 and A5/2 as "3 registers"; A5/2 actually adds a fourth register that controls the clocking.
+
+### Nonlinear combiner with memory: E0 (Bluetooth)
+
+E0 (Bluetooth) combines **4 LFSRs** with a nonlinear combining function that has a small memory (state). It was broken by Lu, Meier and Vaudenay (2005, conditional correlation attack). The lecture lists it with A5/1 and RC4 under **avoid**.
+
+### NLFSR designs: Trivium and Grain
+
+Modern hardware-oriented designs use **nonlinear feedback** directly.
+
+**Trivium** (De Cannière and Preneel, 2004; eSTREAM HW portfolio; ISO standard 2012):
+
+- **80-bit key, 80-bit IV, 288-bit state** in three shift registers (93 + 84 + 111 bits).
+- The update uses three feedback functions, each with **one AND gate** (quadratic). The whole cipher needs only **11 XOR and 3 AND** gates.
+- Initialization: **1152 = 4 × 288** blank rounds. Output: XOR of 6 state bits. At most $2^{64}$ keystream bits per (K, IV).
+- Since only a few bits enter $f_U$, it can compute 64 output bits in parallel for about 60 % more hardware.
+- No shortcut attack in 20 years. The best attacks break reduced initialization (829–961 of 1152 rounds). But the **80-bit key** gives limited protection against brute force.
+
+**Grain-128** (Hell, Johansson, Meier; the original Grain had an 80-bit key, eSTREAM HW profile):
+
+- **128-bit key, 96-bit IV, 256-bit state** = a 128-bit **LFSR** plus a 128-bit **NLFSR**. The LFSR output is XORed into the NLFSR feedback.
+- Output: a sparse nonlinear filter $h$ over bits of both registers. Initialization: 256 rounds.
+- The AEAD variant **Grain-128a** / Grain-128-AEAD was a finalist of the NIST lightweight competition (won by Ascon in 2023).
+
+### Word-based LFSR + FSM: SNOW 3G, ZUC, SNOW V
+
+**SNOW 3G** is used in mobile communication from 3G on: as **UEA2/UIA2** in UMTS and as **EEA1/EIA1** in LTE:
+
+- 128-bit key and 128-bit IV.
+- The LFSR has **16 words of 32 bits** over GF($2^{32}$). The FSM has three 32-bit registers R1–R3 with S-boxes derived from AES. The state is 608 bits. The output is one 32-bit word per step.
+- No shortcut attack is known (the best linear attacks cost about $2^{172}$–$2^{177}$).
+- **ZUC** (proposed by China) is a related design adopted as EEA3.
+- **SNOW V** (256-bit key, uses AES rounds) targets 5G.
+
+<KeyPoints>
+
+- Ways to add nonlinearity: filter generator (nonlinear $f_O$), combination generator, irregular clocking, NLFSR, extra FSM.
+- Filter and combination generators are vulnerable to correlation and algebraic attacks.
+- A5/1: 64-bit key, 22-bit IV, three LFSRs of 19/22/23 bits, majority clocking, 228-bit frames. Broken (TMTO, rainbow tables, ciphertext-only).
+- Trivium: 80-bit key/IV, 288-bit state, 11 XOR + 3 AND, 1152 init rounds. Grain-128: 128-bit key, 96-bit IV, LFSR + NLFSR. SNOW 3G / ZUC protect 3G/4G.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-09", "stream-ciphers-20", "stream-ciphers-21", "stream-ciphers-57"]} />
+
+## Generic attacks
+
+Generic attacks use only the sizes $k$ (key), $v$ (IV) and $m$ (state), not the inner details of the cipher.
+
+### Attack models
+
+<Definition term="Attack model (stream ciphers)">
+
+An attack is described by three things:
+
+1. **Attacker information:** ciphertext only; **known plaintext** (the standard model for stream ciphers: known IV + $D$ bits of plaintext/ciphertext, which give $D$ keystream bits); or **chosen IV** (resynchronization attack: the attacker picks IVs and obtains their keystreams).
+2. **Resources:** time $T$, memory $M$, precomputation $P$, data $D$.
+3. **Goal:** in increasing strength, **distinguishing** the keystream from random, **predicting** further keystream bits, and **key recovery**.
+
+With many keys in use ($\mu$ keys), key recovery can be *existential* (any one key), *targeted* (a specific key), or *universal* (all keys, as in mass surveillance).
+
+</Definition>
+
+### Exhaustive key search
+
+Try all $2^k$ keys. The expected cost is $T = 2^{k-1}$ (half the key space). On average fewer than 2 keystream bits are needed to reject a wrong key ($\tau = \sum_i i/2^i \le 2$). With $\mu$ target keys and the same IV, one of them falls after about $2^k/(\mu + 1)$ trials.
+
+- **2024 (Handbook):** an 80-bit key is within reach of a well-funded organization. A 64-bit key falls to a few hundred PCs or a few FPGAs in days. Old export ciphers used 40, 56, 64 or 80 bits.
+- **Quantum (Grover):** search takes $O(2^{k/2})$, so double the key length. **Recommendation: $k \ge 128$, and 256 for long-term security.**
+
+### Time–memory trade-offs
+
+Precompute once, then recover many keys faster.
+
+- **Full table:** $P = 2^k$, $M = 2^k$, $T = 1$. Unrealistic.
+- **Hellman (1980)** for a random function: $P = 2^k$, $M = T = 2^{2k/3}$, with trade-off curve $T \cdot M^2 = 2^{2k}$. Success about 55 %. False alarms occur because chains merge.
+- **For a permutation:** $M = T = 2^{k/2}$.
+- **Rainbow tables (Oechslin 2003):** use a different function variant per column, so chains only merge when they collide in the same column. One table with $m = t = 2^{n/2}$ succeeds with about 86 %; four tables reach about 99.97 %.
+
+### State recovery: time–memory–data trade-off
+
+Many ciphers use the key only in $f_I$. Recovering the **state** at any time then gives all subsequent keystream (and often previous keystream and the key, by running backwards). This is the attack of Babbage and Golić:
+
+1. Precompute $M$ random states and their first $m$ keystream bits. Store them sorted.
+2. From $D$ known keystream bits, take every $m$-bit window and look it up.
+3. A match is expected when $M \cdot D \approx 2^m$.
+
+<Formula title="State-recovery trade-off">
+
+$$
+M \cdot T = 2^m \quad (T \approx D), \qquad \text{e.g. } M = 2^{2m/3},\ D = T = 2^{m/3}.
+$$
+
+For **A5/1** ($m = 64$): $M = 2^{42.7}$ stored states (about 51 TB) and only $D \approx 2^{21.3}$ bits (about 315 KB) of known keystream recover the state. **Consequence:** the state must be at least twice the key size, $m \ge 2k$, if $f_U$ and $f_O$ do not depend on K or IV. Otherwise state recovery is cheaper than brute force.
+
+</Formula>
+
+### Parameter recommendations (Handbook)
+
+- **Key** $k \ge 128$ bits; $k = 256$ for long-term (post-quantum) security.
+- **IV** at least $k$ bits long, and **never repeated** under the same key.
+- **State** $m \ge 2k$ when the key and IV are not used in $f_U$ and $f_O$; otherwise $m \ge k$ is enough.
+
+<Callout type="exam" title="Why is Trivium's state 288 bits and A5/1 broken?">
+
+The TMD trade-off makes state recovery cost about $2^{m/2}$. Trivium: $288/2 = 144 > 80$, so the bottleneck is the 80-bit key. A5/1: $m = 64$, so $2^{32}$-scale work. That is practical, together with its 64-bit (effectively 54-bit) key.
+
+</Callout>
+
+<KeyPoints>
+
+- Models: known plaintext (standard), chosen IV / resynchronization. Goals: distinguish, predict, key recovery.
+- Brute force: $2^{k-1}$ expected. Grover: $2^{k/2}$. So use 128-bit keys, or 256-bit for the long term.
+- Hellman TMTO: $TM^2 = 2^{2k}$. Rainbow tables reduce chain merges.
+- State recovery TMD: $M \cdot T \approx 2^m$, so the state must satisfy $m \ge 2k$. A5/1 ($m = 64$) is broken this way.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-23", "stream-ciphers-37", "stream-ciphers-45", "stream-ciphers-58"]} />
+
+## RC4
+
+### The algorithm
+
+**RC4** was designed by **Ron Rivest in 1987** for RSA Data Security. It was proprietary and secret until leaked anonymously. The Handbook gives the leak date as 1992; the usually cited date is September 1994 on the Cypherpunks mailing list. RC4 is byte-oriented, very simple and fast in software. Key size is variable: **40–2048 bits** (1 to 256 bytes); common sizes were 40 bits (export) and 128 bits. It was widely deployed in **SSL/TLS (until 2015)**, **WEP** and WPA-TKIP, Lotus Notes and others.
+
+**State:** a **permutation $S$ of the 256 byte values 0..255** and two indices $i, j$. **Output:** one byte per step.
+
+```text
+KSA (key scheduling) – key K of λ bytes
+  for i = 0..255: S[i] = i                 # identity permutation
+  j = 0
+  for i = 0..255:
+      j = (j + S[i] + K[i mod λ]) mod 256
+      swap(S[i], S[j])
+  i = j = 0
+
+PRGA (keystream generation) – one byte per call
+  i = (i + 1) mod 256                      # i walks linearly
+  j = (j + S[i]) mod 256                   # j jumps by S[i]
+  swap(S[i], S[j])                         # S stays a permutation
+  output Z = S[(S[i] + S[j]) mod 256]
+```
+
+Note that **RC4 has no IV input**: it is a PRBG, not a tPRBG. Every protocol had to add its own per-message key derivation, and WEP did this badly.
+
+### Biases and correlations
+
+RC4's state is a permutation, but the keystream is **not uniform**, especially at the start. The lecture lists these weaknesses:
+
+- **KSA key correlations** (early keystream bytes are related to key bytes, especially for weak IVs). In general $Z[j]$ is biased toward $K[j+1] + j$. Weak-IV case (FMS/KoreK): $\Pr[Z_1 = K_2 + 1] \approx 2/256$ (about 0.78 %).
+- **Global, IV-independent biases** (lecture values):
+  - $\Pr[Z_1 = 0] \approx 2/256$
+  - $\Pr[Z_2 = 0] \approx 1.5/256$
+  - $\Pr[(Z_{256} + Z_{257}) \bmod 256 = 0] \approx 2/256$
+- **Multi-byte correlations** (rarer, weaker): for example $\Pr[Z_1 = Z_2 = 0] \approx 3\cdot 2^{-16}$.
+
+<Callout type="note" title="Slides vs Handbook: second-byte bias">
+
+The Handbook (and the classic Mantin–Shamir result) states that the **second** output byte is 0 with probability **$2/256$** instead of $1/256$. The slide lists $2/256$ for $Z_1 = 0$ and $1.5/256$ for $Z_2 = 0$. If asked, quote the Handbook / Mantin–Shamir version ($\Pr[Z_2 = 0] \approx 2/256$, twice the uniform value) and mention that the slides give slightly different numbers. The point the exam wants is the same: **early RC4 output bytes are measurably biased**.
+
+</Callout>
+
+### How the biases are exploited
+
+**Plaintext recovery from a global bias** (broadcast attack): the same plaintext byte $P_i$ is encrypted many times under different keys, as with a cookie or password in every HTTPS request. If $\Pr[Z_i = 0]$ is about twice $1/256$, then $C_i = P_i \oplus Z_i$ equals $P_i$ more often than any other value. **The most frequent ciphertext value at position $i$ is the plaintext byte.**
+
+**Key recovery (WEP, FMS/KoreK):** choose or collect weak IVs that bias early bytes, for example $Z_1 \approx K[2] + 1$. The most frequent $Z_1^*$ gives $K[2] = Z_1^* - 1$. Repeat byte by byte for the whole key. Lesson from the lecture: **even small biases are devastating at scale.**
+
+Advice to discard the first several hundred bytes ("RC4-drop") came later. It slows RC4 down and does not help, because biases also exist further in the keystream.
+
+### WEP: a case study in getting everything wrong
+
+WEP (the original Wi-Fi security standard) encrypted each packet with RC4 under the per-packet key **$IV \| K$**: a public **24-bit IV** prepended to the 40- or 104-bit shared key. Integrity came from a **CRC-32** checksum (the ICV) encrypted together with the data.
+
+```mermaid
+flowchart LR
+  IV["IV: 24 bits, sent in clear"] --> CAT["IV || K"]
+  K["shared key K: 40/104 bits"] --> CAT
+  CAT --> RC4["RC4"]
+  RC4 --> X(("XOR"))
+  M["data || CRC-32"] --> X
+  X --> C["IV, ciphertext"]
+```
+
+<Compare title="WEP flaws and their fixes" left="Flaw" right="Principle violated / fix" rows={[
+  ["24-bit IV: only $2^{24}$ values; repeats after about $2^{12}$ packets (birthday), certain after $2^{24}$", "Keystream reuse gives $C_1 \\oplus C_2 = P_1 \\oplus P_2$. Use a long nonce (at least 96 bits) or a counter, and rekey"],
+  ["Key = IV ‖ K: the attacker knows and controls part of the RC4 key; weak IVs trigger KSA correlations", "FMS attack: **key recovery in minutes**. RC4 has no IV input, so use a proper tPRBG / KDF"],
+  ["CRC-32 as integrity check (linear)", "Bit flipping: flip CT bits and fix the CRC. Use a cryptographic MAC / AEAD"],
+  ["Same static key for all users, no key management", "Use per-session keys (WPA2: 4-way handshake, AES-CCMP)"],
+]} />
+
+WPA-TKIP kept RC4 with per-packet key mixing as a firmware-upgrade stop-gap. Statistical biases at scale still allowed plaintext recovery.
+
+### The end of RC4 in TLS
+
+Ironically, after padding-oracle attacks on CBC, RC4 had a **comeback**: by 2013 about half of all TLS traffic used RC4. Then a series of bias attacks followed.
+
+<Timeline items={[
+  { year: "1987", title: "RC4 designed", text: "Ron Rivest, RSA Data Security; proprietary and secret." },
+  { year: "2001", title: "FMS attack on WEP", text: "Weak IVs + KSA correlations: WEP key recovery in minutes." },
+  { year: "2013", title: "Royal Holloway attack", text: "AlFardan et al.: TLS plaintext recovery from biases with about $2^{24}$ connections." },
+  { year: "2015", title: "Attacks Only Get Better", text: "Garman et al.: password recovery in TLS with about $2^{26}$ encryptions." },
+  { year: "2015", title: "NOMORE", text: "Vanhoef & Piessens: decrypt a TLS (HTTPS) cookie within about 75 hours; also WPA-TKIP." },
+  { year: "2015", title: "RFC 7465", text: "IETF prohibits RC4 cipher suites in TLS." },
+  { year: "2016", title: "Browsers drop RC4", text: "Removed from IE, Edge, Chrome and Firefox." },
+]} />
+
+<KeyPoints>
+
+- RC4: 256-byte permutation state with indices $i, j$; KSA + PRGA; byte output; 40–2048-bit keys; **no IV**.
+- Biases: early bytes ($\Pr[Z_2 = 0] \approx 2/256$), KSA correlations with key bytes, and long-term biases.
+- Exploits: broadcast plaintext recovery (most frequent CT byte = PT byte); WEP key recovery (FMS).
+- WEP: 24-bit IV ‖ key, so IV collisions, related-key weak IVs and CRC-32 malleability. All are design errors.
+- RC4 was banned from TLS in 2015 (RFC 7465) and removed from browsers in 2016. **Avoid RC4, A5/1 and E0.**
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-10", "stream-ciphers-11", "stream-ciphers-12", "stream-ciphers-44", "stream-ciphers-59"]} />
+
+## The eSTREAM project
+
+**eSTREAM** was part of the ECRYPT network, **2004–2008**. Its goal was secure and efficient stream ciphers to **replace RC4 and A5/1**. There were two profiles:
+
+- **Profile 1 (software):** high throughput in software; $k = 128$, IV of 64 or 128 bits.
+- **Profile 2 (hardware):** low resources (gates, power); $k = 80$, IV of 32 or 64 bits.
+
+Timeline (lecture): 2005 – 34 candidates; 2006 – 20 in phase 2; 2007 – 12 finalists; 2008 – final portfolio.
+
+| Profile 1 (SW) | Notes | Profile 2 (HW) | Notes |
+|---|---|---|---|
+| **HC-128** (HC-256) | table-based, fast in SW, RC4-like principles | **Grain** (v1; Grain-128a with AEAD) | LFSR + NLFSR, compact HW |
+| **Rabbit** | word-oriented, 128-bit key | **MICKEY 2.0** | LFSR with irregular (mutual) clock control |
+| **Salsa20/12** | ARX; later superseded by ChaCha | **Trivium** | 288-bit state, 80-bit key/IV, NLFSR |
+| **Sosemanuk** | limited real-world adoption | (F-FCSR-H v2) | in the 2008 portfolio, broken soon after, removed |
+
+<Callout type="note" title="Portfolio size: slides vs Handbook">
+
+The Handbook says the 2008 portfolio had **four ciphers per profile** (profile 2 included F-FCSR-H v2) and that F-FCSR-H v2 was broken shortly after. The slide gives the **final portfolio of 7**, after its removal. The slide lists the HW Grain as "Grain v1". The Handbook text speaks of the Grain family, Grain and Grain-128.
+
+</Callout>
+
+Lecture conclusion: the outcome was efficient, secure and widely used ciphers. Salsa20's successor ChaCha became the mainstream software stream cipher.
+
+<KeyPoints>
+
+- eSTREAM 2004–2008 replaced RC4/A5/1. SW profile: HC-128, Rabbit, Salsa20/12, Sosemanuk. HW profile: Grain v1, MICKEY 2.0, Trivium.
+- 34 candidates, then 20, then 12, then a portfolio of 8, reduced to 7 after F-FCSR-H v2 was broken.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-16", "stream-ciphers-25"]} />
+
+## Salsa20 and ChaCha20
+
+### ARX design
+
+**Salsa20** (2005) and its refinement **ChaCha** (2008) were designed by Daniel J. Bernstein. They are **ARX** ciphers. Their only operations are on 32-bit words:
+
+- **A**ddition modulo $2^{32}$ (nonlinear over GF(2), because of the carries),
+- **R**otation by constant amounts (diffusion across bit positions),
+- **X**OR.
+
+<Definition term="ARX">
+
+A design that uses only modular Addition, fixed-distance Rotation and XOR on machine words. ARX gives nonlinearity (from the carries) and diffusion without S-box tables. It is therefore fast in plain software, easy to implement in **constant time** (no secret-dependent table lookups, so no cache-timing leaks), and small in code.
+
+</Definition>
+
+### State, key, counter and nonce
+
+ChaCha20 is essentially a **keyed hash function in counter mode**. A block function maps (key, counter, nonce) to **64 bytes of keystream**. The block index is the counter, so any block can be computed directly (random access, parallelism), as in CTR mode. The key enters **every block** (lecture: "key use: not only init phase").
+
+The state is a $4 \times 4$ matrix of 32-bit words, 512 bits in total (ChaCha20, RFC 8439 layout):
+
+| | col 0 | col 1 | col 2 | col 3 |
+|---|---|---|---|---|
+| row 0 | const "expa" | const "nd 3" | const "2-by" | const "te k" |
+| row 1 | key 0 | key 1 | key 2 | key 3 |
+| row 2 | key 4 | key 5 | key 6 | key 7 |
+| row 3 | **counter** | nonce 0 | nonce 1 | nonce 2 |
+
+- **4 constant words** ("expand 32-byte k"), **8 key words** (256-bit key), and in RFC 8439 **a 32-bit block counter plus a 96-bit nonce**. Bernstein's original ChaCha uses a 64-bit counter and a 64-bit nonce.
+- The 32-bit counter of 64-byte blocks limits one (key, nonce) pair to $2^{32}\cdot 64 = 2^{38}$ bytes = **256 GiB**.
+- The constants prevent the state from being fully attacker-controlled and break symmetry: an all-zero or symmetric state stays symmetric under ARX.
+- **XChaCha20** extends the nonce to 192 bits, so random nonces are safe (birthday bound about $2^{96}$).
+
+<Formula title="ChaCha quarter round QR(a, b, c, d) – 32-bit words">
+
+```text
+a += b; d ^= a; d <<<= 16;
+c += d; b ^= c; b <<<= 12;
+a += b; d ^= a; d <<<= 8;
+c += d; b ^= c; b <<<= 7;
+```
+
+Here `+` is addition mod $2^{32}$, `^` is XOR, and `<<<` is left rotation. Each word is updated **twice** per quarter round. According to the lecture, one flipped input bit changes about **12.5 output bits** of a quarter round on average, which is better diffusion than Salsa20.
+
+</Formula>
+
+**Rounds.** ChaCha20 performs **20 rounds = 10 double rounds**. A double round is
+
+- a **column round**: QR on the four columns (0,4,8,12), (1,5,9,13), (2,6,10,14), (3,7,11,15), then
+- a **diagonal round**: QR on (0,5,10,15), (1,6,11,12), (2,7,8,13), (3,4,9,14).
+
+**Feed-forward.** After the 20 rounds, the **original input state is added word-wise** (mod $2^{32}$) to the result. The sum is serialized as 64 keystream bytes. Without this addition, the rounds would be an invertible public permutation: from one keystream block an attacker could run the rounds backwards to the input state, **which contains the key**. The feed-forward makes the block function non-invertible.
+
+```mermaid
+flowchart LR
+  IN["state: const, key, counter, nonce"] --> R["20 rounds = 10 x (column + diagonal QR)"]
+  R --> ADD(("+ mod 2^32"))
+  IN --> ADD
+  ADD --> KS["64-byte keystream block"]
+  KS --> X(("XOR"))
+  P["64-byte plaintext block"] --> X
+  X --> C["ciphertext block"]
+```
+
+<Compare title="Salsa20 vs ChaCha20" left="Salsa20" right="ChaCha20" rows={[
+  ["Designer / year", "Bernstein, 2005 (eSTREAM SW portfolio as Salsa20/12)", "Bernstein, 2008"],
+  ["Quarter round", "$b \\mathrel{\\oplus}= (a+d) \\lll 7$, $c \\mathrel{\\oplus}= (b+a) \\lll 9$, $d \\mathrel{\\oplus}= (c+b) \\lll 13$, $a \\mathrel{\\oplus}= (d+c) \\lll 18$", "Rotations 16, 12, 8, 7; each word updated twice"],
+  ["Diffusion", "Good", "Better (more change per quarter round), same speed"],
+  ["Rounds", "20 (reduced: Salsa20/12, /8)", "20 (reduced: ChaCha12, ChaCha8)"],
+  ["Layout", "Constants on the diagonal", "Constants in the first row; column then diagonal rounds"],
+  ["Use today", "Mostly replaced by ChaCha", "TLS 1.2/1.3, SSH, WireGuard; RFC 8439"],
+]} />
+
+<Compare title="RC4 vs ChaCha20" left="RC4" right="ChaCha20" rows={[
+  ["Structure", "256-byte permutation state, swaps and table lookups", "512-bit matrix, ARX rounds in counter mode"],
+  ["IV / nonce", "None (protocols concatenate IV and key, as in WEP)", "Built-in 96-bit nonce + 32-bit counter"],
+  ["Random access / parallel", "No (sequential state)", "Yes (counter mode)"],
+  ["Key use", "Only in the KSA", "In every block (key words in the state)"],
+  ["Statistics", "Biased keystream, key correlations", "No known bias for 20 rounds"],
+  ["Side channels", "Secret-indexed lookups", "Constant time (no tables)"],
+  ["Status", "Broken / prohibited (RFC 7465)", "Recommended (with Poly1305)"],
+]} />
+
+<KeyPoints>
+
+- ChaCha20: ARX on 32-bit words; $4 \times 4$ word state = 4 constants + 8 key words (256-bit key) + 32-bit counter + 96-bit nonce (RFC 8439).
+- Quarter round: add, XOR, rotate with constants 16, 12, 8, 7. 20 rounds = 10 × (column + diagonal round).
+- Feed-forward (adding the input state) makes the block function non-invertible, so the key is protected.
+- Output is 64 bytes per block, in counter mode (parallel, random access). The key is used in every block.
+- One (key, nonce) pair encrypts at most $2^{38}$ bytes = 256 GiB. The nonce must be unique.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-13", "stream-ciphers-14", "stream-ciphers-15", "stream-ciphers-47", "stream-ciphers-51"]} />
+
+## ChaCha20-Poly1305 and recommendations
+
+### Authenticated encryption
+
+A stream cipher alone is malleable. In practice, **ChaCha20 is used together with the MAC Poly1305** as the AEAD scheme **ChaCha20-Poly1305** (RFC 8439). It is used in TLS 1.2/1.3, SSH, WireGuard and others.
+
+<Definition term="Poly1305">
+
+A **one-time** authenticator (MAC) by Bernstein. The message is split into 16-byte chunks, which are the coefficients of a polynomial. The polynomial is evaluated at a secret point $r$ modulo the prime $2^{130} - 5$, and a secret $s$ is added. The result is a 128-bit tag. The key $(r, s)$ is 256 bits and must be used for **one message only**.
+
+</Definition>
+
+<Definition term="AEAD (authenticated encryption with associated data)">
+
+Encryption that gives confidentiality of the plaintext and integrity/authenticity of both the ciphertext and additional unencrypted data (headers). Decryption rejects any modified input.
+
+</Definition>
+
+**Construction (RFC 8439):**
+
+1. Compute ChaCha20 block 0, with key $K$, nonce $N$ and counter 0. Its first 32 bytes are the **one-time Poly1305 key** $(r, s)$.
+2. Encrypt the plaintext with ChaCha20 starting at **counter 1**.
+3. Tag = Poly1305 over AAD ‖ padding ‖ ciphertext ‖ padding ‖ len(AAD) ‖ len(CT). This is encrypt-then-MAC.
+4. Send nonce, ciphertext and the 16-byte tag. The receiver verifies the tag **before** decrypting.
+
+```mermaid
+flowchart LR
+  KN["key K, nonce N"] --> B0["ChaCha20 block, counter 0"]
+  B0 --> PK["one-time Poly1305 key r, s"]
+  KN --> ENC["ChaCha20, counter 1, 2, ..."]
+  P["plaintext"] --> ENC
+  ENC --> C["ciphertext"]
+  C --> MAC["Poly1305"]
+  AAD["associated data"] --> MAC
+  PK --> MAC
+  MAC --> T["128-bit tag"]
+```
+
+<Callout type="danger" title="Nonce reuse in ChaCha20-Poly1305">
+
+Reusing a (key, nonce) pair is **doubly fatal**:
+
+1. **The keystream repeats**, so $C_1 \oplus C_2 = P_1 \oplus P_2$ and confidentiality is lost.
+2. **The Poly1305 one-time key repeats.** From two messages with the same $(r, s)$ the attacker can solve for the key and then **forge tags** for arbitrary messages, so integrity is lost.
+
+AES-GCM behaves the same way (CTR keystream reuse + GHASH key recovery leads to forgery). Use counters, or XChaCha20 if nonces must be random.
+
+</Callout>
+
+<Compare title="ChaCha20-Poly1305 vs AES-GCM" left="ChaCha20-Poly1305" right="AES-GCM" rows={[
+  ["Encryption", "ChaCha20 stream cipher (ARX)", "AES in CTR mode"],
+  ["MAC", "Poly1305 (mod $2^{130}-5$)", "GHASH (in GF($2^{128}$))"],
+  ["Key / nonce / tag", "256-bit key / 96-bit nonce / 128-bit tag", "128 or 256-bit key / 96-bit nonce / 128-bit tag"],
+  ["Fast on", "Any CPU in pure software (mobile, IoT, no AES-NI)", "CPUs with AES-NI + carry-less multiply"],
+  ["Side channels", "Constant time by design", "Table-based software AES leaks timing; HW instructions are safe"],
+  ["Nonce reuse", "Keystream reuse + MAC forgery", "Keystream reuse + forgery"],
+]} />
+
+### Recommendations (lecture)
+
+- **Avoid:** RC4, A5/1, E0.
+- **Prefer:** ChaCha20-Poly1305 and AES-GCM (both AEAD).
+- **Constrained devices:** Trivium, Grain-128a, ZUC, SNOW 3G.
+- **ChaCha:** ARX, 64-byte blocks, used in TLS, SSH and WireGuard.
+
+<Callout type="exam" title="Application question pattern">
+
+*"Choose a cipher for X."*
+
+- **Server with AES-NI:** AES-GCM.
+- **Phone or embedded CPU without AES hardware, or when constant time matters:** ChaCha20-Poly1305.
+- **Tiny hardware (RFID, sensors):** Trivium or Grain-128a.
+- **Mobile network standards:** SNOW 3G or ZUC.
+
+Always choose **authenticated** encryption, and justify the choice in one line: speed on that platform, side-channel resistance, nonce handling.
+
+</Callout>
+
+<KeyPoints>
+
+- ChaCha20-Poly1305 = ChaCha20 encryption + Poly1305 one-time MAC. The MAC key comes from ChaCha20 block 0; encryption starts at counter 1; the tag is 128 bits.
+- Nonce reuse destroys confidentiality (XOR of plaintexts) **and** integrity (forgeries).
+- Prefer ChaCha20-Poly1305 or AES-GCM; Trivium, Grain-128a, ZUC or SNOW 3G for constrained hardware; avoid RC4, A5/1 and E0.
+
+</KeyPoints>
+
+<Quiz ids={["stream-ciphers-19", "stream-ciphers-24", "stream-ciphers-48", "stream-ciphers-56"]} />
+
+## Exam cheat sheet
+
+**Core definitions**
+
+| Term | One-line definition |
+|---|---|
+| Stream cipher | $C = P \oplus KS$, $KS = f(K, IV)$; keystream from a short key; computational security |
+| OTP / Vernam | Truly random key, $\lvert K \rvert = \lvert P \rvert$, used once; perfect secrecy |
+| Perfect secrecy | $H(P \mid C) = H(P)$; requires $H(K) \ge H(P)$ (Shannon) |
+| PRBG / tPRBG | $f(K)$ / $f(K, IV)$: output indistinguishable from random for bounded adversaries |
+| IV / nonce | Public, **unique** per key (not secret); random IVs need at least 128 bits |
+| Synchronous | KS independent of PT/CT; no error propagation; loss leads to desync |
+| Self-synchronizing | KS from the last $n$ CT bits; auto-resync; limited error propagation; only CFB |
+| Malleability | $C \oplus \Delta$ decrypts to $P \oplus \Delta$; fix with MAC / AEAD (not CRC) |
+| LFSR | $s_{t+L} = \bigoplus c_i s_{t+L-i}$; $C(x) = 1 + c_1x + \dots + c_Lx^L$ |
+| Linear complexity | Length of the shortest LFSR generating the sequence; BM needs $2L$ bits |
+| ARX | Add mod $2^{32}$, Rotate, XOR (Salsa20, ChaCha, Rabbit) |
+
+**Key formulas**
+
+- Keystream reuse: $C_1 \oplus C_2 = P_1 \oplus P_2$; known $P_1$ gives $P_2 = C_1 \oplus C_2 \oplus P_1$ and $KS = C_1 \oplus P_1$.
+- OTP bias: $\Pr[C=1] = 0.5(1-a) + 0.5a = 0.5$.
+- LFSR max period $2^L - 1$, reached for every nonzero seed if and only if $C(x)$ is primitive. There are $\varphi(2^L-1)/L$ primitive polynomials.
+- Random IVs: $t \approx \sqrt{\alpha}\cdot 2^{(v+1)/2}$ ($v = 64$, $\alpha = 10^{-9}$ gives 192,076).
+- State size against repetition (random mapping): $m \ge 2\log_2\ell - \log_2\alpha - 1$.
+- Brute force: $2^{k-1}$ expected; with $\mu$ keys $2^k/(\mu+1)$; Grover $2^{k/2}$.
+- Hellman TMTO: $TM^2 = 2^{2k}$, $M = T = 2^{2k/3}$. State-recovery TMD: $M \cdot T \approx 2^m$, so $m \ge 2k$.
+- ChaCha20 limit per (K, nonce): $2^{32}$ blocks × 64 B $= 2^{38}$ B $= 256$ GiB.
+- CFB with AES: an error garbles 128 bits (CFB-1), 16 bytes (CFB-8) or 1 block (CFB-128), plus a bit flip at the error.
+
+**Cipher parameters**
+
+| Cipher | Key | IV / nonce | State | Notes |
+|---|---|---|---|---|
+| A5/1 (GSM, 1987) | 64 (10 bits zeroed) | 22 (frame counter) | 64 = 19+22+23 | majority clocking; 86+100+228 clocks; broken |
+| E0 (Bluetooth) | – | – | 4 LFSRs + memory | nonlinear combiner; broken (2005) |
+| RC4 (1987) | 40–2048 | none | 256-byte permutation + $i, j$ | biased; WEP, TLS; banned 2015 |
+| Trivium | 80 | 80 | 288 | 11 XOR + 3 AND; 1152 init; $2^{64}$ bits max |
+| Grain-128 | 128 | 96 | 256 = LFSR 128 + NLFSR 128 | Grain-128a = AEAD |
+| SNOW 3G | 128 | 128 | 16×32 LFSR + 3×32 FSM | UMTS UEA2, LTE EEA1; ZUC = EEA3 |
+| ChaCha20 (RFC 8439) | 256 | 96 + 32-bit counter | 16 × 32-bit words | ARX, 20 rounds, 64-B blocks |
+
+**Must-know attacks and incidents**
+
+- **Venona:** duplicated OTP pages led to decryption of Soviet traffic.
+- **WEP:** 24-bit IV collisions, IV ‖ K gives FMS key recovery in minutes, CRC-32 allows bit flipping.
+- **RC4 in TLS:** 2013 ($2^{24}$ connections), 2015 Garman et al. ($2^{26}$, passwords), 2015 NOMORE (cookie in about 75 h). RFC 7465 in 2015, browsers dropped it in 2016.
+- **A5/1:** TMD/rainbow tables (2009), ciphertext-only attack (Barkan–Biham, 2005).
+- **Pure LFSR:** Berlekamp–Massey with $2L$ bits. Filter and combiner generators: correlation and algebraic attacks.
+- **Nonce reuse in ChaCha20-Poly1305 / AES-GCM:** plaintext XOR leak + MAC forgery.
+
+**Answer templates**
+
+- *Why not reuse a nonce?* Same keystream, so $C_1 \oplus C_2 = P_1 \oplus P_2$. Redundancy or known plaintext then reveals both messages. With AEAD the one-time MAC key also repeats, which enables forgery.
+- *Sync vs self-sync?* Dependence of the keystream, error propagation, behaviour on loss, examples (CTR/ChaCha vs CFB).
+- *Why is RC4 broken?* Keystream biases + KSA key correlations + no IV (WEP used IV ‖ K). Exploited in WEP (key recovery) and TLS (plaintext recovery).
+- *Why is ChaCha20 preferred?* ARX: constant time, fast without AES hardware, 256-bit key, nonce + counter built in, 20 rounds with a large margin, AEAD with Poly1305.

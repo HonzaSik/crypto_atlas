@@ -1,0 +1,1166 @@
+Cryptography is only as strong as the secrecy of its keys. On an ordinary server a key lives in RAM and on disk, where an administrator, a piece of malware, a swap file or a forgotten backup tape can expose it. A **hardware security module (HSM)** moves the keys (and the operations that use them) into a dedicated, physically protected device. The host only ever sees ciphertexts, signatures and *handles* to keys. That moves the question "is my key safe?" to a new place: the **API**, the set of commands the host may send to the device. This chapter covers what secure hardware is and how it is built, the four categories of security it must provide, how keys are organised inside it, and then the main topic of the lecture: **attacks on and with APIs**. These are attacks where every command is used exactly as documented, yet a clever *sequence* of commands leaks a key or a PIN. We finish with PKCS#11, the TPM, new settings (cloud, mobile, portable HSMs) and the FIPS 140 certification levels.
+
+## Why secure hardware
+
+### The problem with software-only key storage
+
+Sensitive data, above all **cryptographic keys** but also financial data and PINs, is vulnerable when it is stored on a normal computer:
+
+- an **adversary with sufficient rights** (root, administrator, a malicious insider) can simply read it;
+- data in **memory can be paged out to disk** (swap), so it ends up on persistent storage without anyone deciding so;
+- data on a hard disk gets **backed up** to storage devices that are not protected;
+- **secure deletion** of such data is hard. Once a key has touched disk, backups, SSD wear-levelling copies and swap may keep it.
+
+The goal of secure hardware is to provide **(fast) secure communication and secure storage of extremely critical data**. It must meet requirements for **physical, logical, environmental and operational security** (see below). The lecture stresses one point repeatedly: **security is never absolute**. Secure hardware raises the *cost* of an attack. It does not make attacks impossible.
+
+### Where secure hardware is used
+
+- **Banking** has always been the critical application. In the **1970s VISA built a worldwide ATM network**. Banks cannot trust *themselves, their employees or their customers*. They need secure storage of encryption keys and protection of sensitive transaction data (above all PINs) while it is processed. This need produced the **HSM**.
+- **Certification authorities (CAs)** need HSMs to *enforce access policies* to the CA signing key and to *accelerate* crypto operations. Support for public-key cryptography has grown a lot in recent decades.
+- **Any company** that must store or process sensitive data securely. In recent years **cloud HSMs** offer this security "as a service".
+
+<Callout type="exam" title="Typical question: why use an HSM at all?">
+
+Answer in 2–3 concrete points. (1) Keys never appear in plaintext in host memory or on disk, so no swap, backup or admin access exposes them. (2) Tamper protection raises the cost of physical attacks. (3) The HSM enforces a key-usage policy (who may use which key for what). (4) Dedicated circuits speed up crypto. Add that the HSM does **not** give absolute security, only a higher cost of attack.
+
+</Callout>
+
+<KeyPoints>
+
+- Keys in RAM or on disk leak through privileged users, swap, backups and imperfect deletion.
+- HSMs come from banking (1970s VISA ATM network: banks distrust their own staff and customers). CAs and later all companies followed, and now "HSM as a service" exists.
+- Goal: secure storage *and* secure, fast use of keys. Security is never absolute; the cost of attack goes up.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-01", "hsm-02"]} />
+
+## HSMs: terminology and form factors
+
+### Basic terminology
+
+<Definition term="Hardware security module (HSM)">
+
+A dedicated, tamper-protected hardware device that generates, stores and uses cryptographic keys inside its own security boundary. The host gets only results (ciphertexts, signatures, MACs, verification yes/no) and references to keys. In the broad sense of the lecture, HSMs include **cryptographic coprocessors and accelerators** (e.g., PCI cards) and **cryptographic smart cards**.
+
+</Definition>
+
+The **host** is the computer (application server, bank mainframe) to which the HSM is attached. The host talks to the HSM only through its **API** (application programming interface), a fixed set of commands.
+
+The lecture sorts **attacks on HSMs** into three groups:
+
+1. **Physical attacks**: opening the device, probing, fault injection.
+2. **Side-channel attacks**: timing, power, electromagnetic emanation.
+3. **Attacks on and with the API**: using legal commands in an unexpected order. This is the focus of the lecture.
+
+Denial-of-service attacks are explicitly **not** of interest here.
+
+<Definition term="Top-level (master) key">
+
+The key at the root of the key hierarchy. It is **always stored inside the HSM** and never leaves it in plaintext. Other keys may be stored *outside* the HSM, but only **encrypted (wrapped) under top-level keys**.
+
+</Definition>
+
+### Examples of secure hardware
+
+<Compare title="Multi-chip vs single-chip secure hardware" left="Multi-chip devices" right="Single-chip devices" rows={[
+  ["What it is", "A whole board (several chips) inside a protected enclosure", "All functions on one chip, the chip itself is the security boundary"],
+  ["Examples on the slides", "IBM 4758, IBM PCI-X (PCIXCC), SafeNet PSO, SafeNet PSG", "Gemalto smart cards, SafeNet iKey (USB token), Dallas iButton, Infineon TPM chip, VeriChip RFID tags, NXP/Philips MIFARE, Czech applications (e.g., ID cards, ISIC student card, passport)"],
+  ["Typical use", "Bank and CA servers, high-throughput crypto", "Personal tokens, ID documents, platform trust (TPM)"],
+  ["Performance", "High (dedicated accelerators)", "Limited (secure storage, simpler crypto)"],
+]} />
+
+### Architecture of a cryptographic coprocessor
+
+A coprocessor is built on a **classical von Neumann computer** (CPU, memory, I/O), with security-specific additions:
+
+- **(+) physical protection**: steel shielding, **epoxy resin** potting, various **sensors** (tamper detection);
+- **(+) true random number generator (TRNG)**: generates cryptographic material (keys, padding values) and the randomness used in **algorithmic countermeasures against side-channel attacks** (e.g., blinding);
+- **(+) special crypto coprocessors**: accelerate both **symmetric and asymmetric** cryptography;
+- **(+) non-volatile RAM (NVRAM)**: keeps its content because it is connected to a **constant power source or a battery**. It stores the most sensitive data, e.g. the **master key**. Battery-backed RAM can be erased *instantly* when tampering is detected;
+- **(−) I/O circuits are restricted**: only a narrow, well-defined communication interface.
+
+Because the device has **limited functionality**, it is **easier to verify** than a general-purpose computer.
+
+```mermaid
+flowchart LR
+  subgraph HSM["Physical security boundary"]
+    CPU[CPU]
+    CP[Crypto coprocessors]
+    RNG[TRNG]
+    MEM[Memory]
+    NV["NVRAM: master key"]
+    TS[Tamper sensors]
+  end
+  Host[Host application] -->|API calls only| IO[Communication interface]
+  IO --> CPU
+  CPU --- CP
+  CPU --- RNG
+  CPU --- MEM
+  CPU --- NV
+  TS --> CPU
+```
+
+<KeyPoints>
+
+- An HSM keeps keys inside a tamper-protected boundary. The host communicates only through the API.
+- Attack classes: physical, side-channel, API attacks. DoS is out of scope.
+- Top-level keys always stay inside. Other keys may be stored outside, wrapped under top-level keys.
+- Architecture: von Neumann computer + physical protection + TRNG + crypto accelerators + battery-backed NVRAM for the master key, with restricted I/O. Limited functionality makes it easier to verify.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-03", "hsm-04"]} />
+
+## Four security categories
+
+The slide's diagram shows nested borders. The **physical security border** encloses CPU, crypto coprocessors, RNG, memory and NVRAM (with tamper sensors). The **logical security border** sits at the communication interface. **Operational security** concerns how the interface is used. **Environmental security** surrounds everything.
+
+<Definition term="Physical security">
+
+Technologies that protect information against **physical attack**: a barrier placed around a computing system to deter unauthorised physical access to the system itself. It is realised by tamper evidence, resistance, detection and response.
+
+</Definition>
+
+<Definition term="Logical security">
+
+The mechanisms by which the operating system and other software **prevent unauthorised access to data**: access control, cryptographic algorithms and protocols, and their implementation in the HSM, exposed through its **API**.
+
+</Definition>
+
+<Definition term="Environmental security">
+
+Protection of the system itself by its surroundings: access policies, guards, cameras, locked server rooms.
+
+</Definition>
+
+<Definition term="Operational security">
+
+Secure **operational and usability rules**: procedures for how people operate the device (e.g., dual control when loading keys, who holds which smart card, how key ceremonies are run).
+
+</Definition>
+
+### Physical security: the tamper vocabulary
+
+*Tampering* is the **unauthorised modification** of a device. Four distinct properties are often confused:
+
+<Definition term="Tamper evidence">
+
+Tampering **leaves evidence** that can be noticed later: seals, special coatings, chemical or mechanical mechanisms that visibly break. It does not stop the attack. It only reveals it afterwards.
+
+</Definition>
+
+<Definition term="Tamper resistance">
+
+The device **resists** tampering, but **only to a certain level**: chemically resistant materials, shielding, epoxy. A determined attacker with enough time and money eventually gets through.
+
+</Definition>
+
+<Definition term="Tamper detection">
+
+Special electronic circuits **detect** tampering while it happens: sensors (temperature, voltage, light, X-ray) and conductive **meshes** wrapped around the circuitry that detect drilling or cutting.
+
+</Definition>
+
+<Definition term="Tamper response">
+
+The **reaction** to detected tampering: **destroying all sensitive information** by erasing, overwriting or physically destroying memory (e.g., cutting power to the battery-backed NVRAM that holds the master key).
+
+</Definition>
+
+<Compare title="Tamper evidence vs resistance vs detection + response" left="Evidence / resistance (passive)" right="Detection + response (active)" rows={[
+  ["Mechanism", "Seals, coatings (evidence); shielding, epoxy, hard materials (resistance)", "Sensors and meshes (detection), then key zeroisation (response)"],
+  ["Stops key extraction?", "Evidence: no, only shows it later. Resistance: only up to a level", "Yes, if it works: the keys are erased before the attacker reaches them"],
+  ["FIPS 140-2 level", "Level 2 requires tamper **evidence**", "Level 3 requires tamper **detection and response**"],
+]} />
+
+<Callout type="exam" title="Do not mix these terms up">
+
+"Tamper-evident" ≠ "tamper-resistant" ≠ "tamper-responsive". A smart card (FIPS 140-2 Level 2 example on the slides) is tamper-*evident*. An HSM at Level 3+ *detects* tampering and *responds* by zeroising keys. If asked "what happens when a Level 3 HSM is opened", the answer is: sensors detect it and all sensitive data (keys) are erased.
+
+</Callout>
+
+### Logical security
+
+Logical security rests on three things:
+
+- **Access control**. It assumes a **trusted environment** exists (someone must decide who is allowed what).
+- **Cryptographic algorithms**: mathematical functions where **only the keys should be secret** (Kerckhoffs). They provide confidentiality, integrity, authentication, etc.
+- **Cryptographic protocols**: distributed algorithms, typically **three to ten messages**. Each step is performed by **calling an API function** of the HSM.
+
+The **API is the only (exactly defined) communication interface between the HSM and the host application.** This is why it is so critical. The lecture's diagnosis of why APIs are so often broken: **"economy prevails over security"**. Vendors support *too many standards* to sell to every customer, so an HSM API contains **hundreds of functions with many parameters**. That leaves a **very big space for errors** and for new attacks.
+
+<KeyPoints>
+
+- Four categories: physical (tamper protection), logical (access control, algorithms, protocols, API), environmental (guards, cameras), operational (procedures).
+- Tamper **evidence** (shows it afterwards), **resistance** (only to a level), **detection** (sensors, meshes), **response** (erase keys).
+- The API is the only interface to the HSM. Commercial pressure produces hundreds of functions with many parameters, so a huge attack surface.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-05", "hsm-06", "hsm-07"]} />
+
+## Security APIs
+
+<Definition term="Security API">
+
+The set of commands that a host may send to a security module (HSM, smart card, TPM). It must let legitimate applications do their job while **enforcing a security policy**: no sequence of calls should reveal a protected key or PIN, no matter how the calls are combined.
+
+</Definition>
+
+The slides (after Mike Bond's tutorial "Security APIs and HSM programming") list two families:
+
+<Compare title="Ready-made vs extensible security APIs" left="Ready-made APIs" right="Extensible APIs" rows={[
+  ["Idea", "Fixed, standardised command set", "Vendor lets customers add or change commands that run inside the HSM"],
+  ["Examples", "RSA's **PKCS #11** (Public Key Cryptographic Standard), **Microsoft CryptoAPI (MSCAPI)**, **IBM Common Cryptographic Architecture (CCA)**", "**SafeNet Functionality Modules**: change or add **all** commands. **IBM UDX** (User Defined eXtensions): add to the CCA function set, but **existing commands cannot be modified**. **nCipher SEE** (Secure Execution Engine): code loaded into the device runs **alongside** the existing nCore API"],
+  ["Pros", "Interoperability, application portability", "Custom security policy can be enforced *inside* the boundary"],
+  ["Risk", "Generic, many options, policy left to the application", "Custom code inside the boundary must be correct itself"],
+]} />
+
+### What makes API design hard
+
+- **Backward compatibility**: old algorithms (DES, RC2) and old key formats stay supported.
+- **Many standards** at once (banking PIN formats, EMV, PKCS#11...): each adds commands, options and formats.
+- **Insiders are the attacker**. Bank programmers and operators legitimately have access to the host and can call any command. The API must protect keys **even against the people who use it**.
+- The policy has to hold for **every possible sequence** of calls, not just the intended workflows. This is why **formal verification** (model checking the API as a protocol) has found many "pure" API attacks.
+
+<KeyPoints>
+
+- Ready-made APIs: PKCS #11 (RSA), MS CryptoAPI, IBM CCA. Extensible: SafeNet FM (modify all), IBM UDX (add only), nCipher SEE (code runs alongside nCore).
+- The API must enforce the policy against the legitimate user (insider) for every possible call sequence.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-08"]} />
+
+## Key hierarchies and key typing
+
+### Key hierarchies
+
+Keys are organised in a **tree**. Top-level keys are the most sensitive and stay inside the HSM. Lower keys are stored **outside**, encrypted by the keys above them. Various hierarchies exist (different systems, vendors, standards). A typical three-level hierarchy looks like this:
+
+```mermaid
+flowchart TD
+  MK["Master key (root key): inside HSM NVRAM"] -->|encrypts or derives| TK1["Transport key (session key)"]
+  MK -->|encrypts or derives| TK2["Transport key (session key)"]
+  TK1 -->|encrypts| DK1["Operational key (data key)"]
+  TK1 -->|encrypts| DK2["Operational key (data key)"]
+  TK2 -->|encrypts| DK3["Operational key (data key)"]
+  DK1 -->|encrypts| D1[User data]
+```
+
+| Level | Role | Lifetime |
+|---|---|---|
+| **Master keys** (root keys) | Generated and stored **in the HSM** (limited memory). Encrypt or derive transport keys | Used **rarely**, renewed **rarely** (renewal is a non-cryptographic, procedural process) |
+| **Transport keys** (session keys) | Encrypt operational keys | **Renewed each session** |
+| **Operational keys** (data keys) | Encrypt **user data** | **Renewed frequently** |
+
+**Why a hierarchy?**
+
+1. **HSM memory is limited.** It cannot hold thousands of keys. With a hierarchy, only the master key must be inside, and the rest are stored outside as encrypted blobs.
+2. **Usage of sensitive keys is limited.** A key that is used often becomes weaker, because the attacker collects more ciphertext for cryptanalysis. The master key encrypts only a few keys, never bulk data. Data keys take the exposure and are changed often.
+
+<Definition term="Key wrapping">
+
+Encrypting one key under another key (a **key-encryption key, KEK**) so that it can be stored or transported outside the HSM. Notation $E_{KEK}(K)$. *Unwrapping* is the reverse, and it happens **inside** the HSM: the result is a new key object (a handle), not plaintext returned to the host.
+
+</Definition>
+
+<Callout type="exam" title="Why session keys / why a key hierarchy?">
+
+This is a "general principles" question. Answer: (1) limited ciphertext exposure under long-term keys, so cryptanalysis is harder. (2) A compromised data key only exposes a limited amount of data. (3) HSM memory is small, so only the root stays inside and the rest is stored wrapped outside. (4) Long-term keys are used rarely, so renewing them is rare too.
+
+</Callout>
+
+### Key typing and key separation
+
+A 3DES key used to protect PINs looks *exactly* like a 3DES key used to encrypt data or to wrap other keys: 112 random bits. If the HSM cannot tell them apart, a command meant for one sort of key can be applied to another. That is the root cause of most attacks below.
+
+<Definition term="Implicit key typing">
+
+The key **type is not inherently attached** to the key (unlike types in a programming language). Instead some **mechanism makes the data distinguishable**: e.g., "data-protection keys must be used with register number 5". Using a key from a different slot or register gives a *wrong decryption*, not an error.
+
+</Definition>
+
+<Definition term="Rigorous key typing">
+
+**All metadata is bound to the key**, so a key carries all its usage information with it (cryptographically bound, e.g. encrypted together with the key or mixed into the wrapping key).
+
+</Definition>
+
+<Definition term="Key separation">
+
+Ensuring that keys of the **same form** (e.g., 3DES keys) but **different purposes cannot be used interchangeably**. This prevents the commands available for one sort of key from being used to **compromise another sort of key**.
+
+</Definition>
+
+### Control vectors (IBM CCA)
+
+<Definition term="Control vector (CV)">
+
+IBM CCA's name for a key **type** (used, e.g., in the IBM 4758). A **64-bit value** that describes the allowed **usage and separation** of a key: which functions are allowed for a key type, or even for a single key. Examples of CCA key types: `OKEYXLAT` (outbound key translation), `OPINENC` (outbound PIN encryption), `PINGEN` (PIN generation), `PINVER` (PIN verification). Double-length keys use different CVs for their left and right halves.
+
+</Definition>
+
+How the CV is bound to the key:
+
+<Formula title="Control-vector key wrapping (IBM CCA)">
+
+$$
+\text{token} = \big(CV,\; E_{KM \oplus CV}(K)\big)
+$$
+
+Before the key $K$ is encrypted or decrypted under the master key $KM$ (or a KEK), the CV is **XORed with the master key**. The CV travels **in plaintext** next to the encrypted key. When a key is imported or used, the caller must present the correct CV. A **wrong CV gives a different decryption key, so a different (garbage) key comes out**. The HSM also checks the CV against the requested command ("control vector checking") before it processes anything.
+
+</Formula>
+
+So the type cannot be changed by editing the plaintext CV: the key would decrypt to garbage. This is a form of **rigorous key typing**.
+
+<KeyPoints>
+
+- Hierarchy: master (in HSM, rarely used or renewed) → transport/session (renewed each session) → operational/data (renewed frequently).
+- Reasons: limited HSM memory, and limited use of sensitive keys (less ciphertext for the attacker).
+- Implicit typing (type comes from context or register), rigorous typing (metadata bound to the key), key separation (same-form keys with different purposes are not interchangeable).
+- IBM CCA control vector: 64-bit type. Key encrypted under $KM \oplus CV$, CV stored in plaintext. Wrong CV means wrong key.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-09", "hsm-10", "hsm-11"]} />
+
+## API attacks: three root problems
+
+<Definition term="API attack">
+
+An attack in which the adversary (typically an **insider** with access to the host) issues only **legitimate API commands**, but in an unexpected combination or with unexpected parameters. The goal is to extract a secret key or PIN, or to break the policy. No physical tampering and no cryptanalytic breakthrough is needed. Ross Anderson and Mike Bond popularised the term in the early 2000s, and Jolyon Clulow showed many such attacks on PKCS#11 and PIN processing.
+
+</Definition>
+
+The lecture groups the attacks by **three major problems of cryptographic APIs**:
+
+| Problem | Typical causes | Attacks covered |
+|---|---|---|
+| **Insufficient ensuring of key integrity** | backward compatibility (DES, RC2), key parts not bound, weak type separation | Known-key attack (VSM), two-time type, meet-in-the-middle, conjuring keys from nowhere, 3DES key binding |
+| **Insufficient checking of function parameters** | banking APIs that work with PINs accept attacker-controlled tables, offsets and formats | decimalisation table attacks, ANSI X9.8 attacks, EMV secure messaging attacks |
+| **Insufficient enforcing of security policy** | PKCS #11 is "only a set of functions", designed for **one-user tokens** | wrap/decrypt key separation, weaker key, related key, reduced key space, public-key attacks |
+
+<Callout type="exam" title="Classifying an attack">
+
+If the exam describes an attack, name the problem class. *Two halves of a key can be swapped* → key integrity. *The HSM accepts any decimalisation table* → parameter checking. *A key may both wrap and decrypt* → policy enforcement. Then name the fix: bind the metadata or key parts with integrity, validate or fix the parameters, enforce attribute policies.
+
+</Callout>
+
+## Attacks on key integrity
+
+### Known-key attack on the Visa Security Module
+
+The **Visa Security Module (VSM)** was installed in many banks and first-generation ATM networks. Its design:
+
+- Keys are generated inside the VSM, **encrypted under the master key $KM$**, and **stored outside** the VSM. The command is `GenerateKeyPart()`.
+- The **terminal master key $KMT$** shared with an ATM is set up manually under a **dual-control policy**. Two (or more) officers each enter a key part, and the HSM XORs them with `CombineKeyParts()`. Neither officer alone knows $KMT$.
+
+Correct use:
+
+$$
+\texttt{CombineKeyParts}\big(E_{KM}(KMT_1),\,E_{KM}(KMT_2)\big) = E_{KM}(KMT_1 \oplus KMT_2) = E_{KM}(KMT)
+$$
+
+**The flaw: key parts are not separated.** The HSM does not check that the two parts are *different* parts from different people. One person can enter the same part twice:
+
+$$
+\texttt{CombineKeyParts}\big(E_{KM}(KMT_1),\,E_{KM}(KMT_1)\big) = E_{KM}(KMT_1 \oplus KMT_1) = E_{KM}(0)
+$$
+
+```mermaid
+sequenceDiagram
+  participant P as Malicious programmer
+  participant H as VSM
+  P->>H: GenerateKeyPart()
+  H-->>P: E_KM(KMT1)
+  P->>H: CombineKeyParts(E_KM(KMT1), E_KM(KMT1))
+  H-->>P: E_KM(0) - a valid terminal key equal to 0
+  P->>H: export PIN derivation key KPD under this terminal key
+  H-->>P: E_0(KPD)
+  Note over P: decrypt with the known key 0 to get KPD
+  Note over P: PIN = f(KPD, PAN) for any account
+```
+
+Consequences:
+
+1. The attacker (e.g., a malicious bank programmer) now **knows a valid terminal key** (zero).
+2. Terminal keys are used to send keys to ATMs, so the **PIN derivation key $KPD$ can be exported** under this known key and decrypted. (The ATM itself needs $KPD$ for PIN verification when the network is down.)
+3. $KPD$ is what the bank uses for **PIN generation and verification**. With $KPD$ and the **primary account number (PAN)**, the attacker can **compute the PIN of any account**.
+
+**Fix:** enforce real dual control, so the parts come from different authenticated officers and are typed as "part 1" and "part 2". Reject a combination that results in a known or weak value.
+
+### "Two-time type" attack (VSM)
+
+In the VSM, **different key types are separated by encrypting them under different master keys**. The VSM supports **9 key types, so it has 9 master keys**. Note: here $E_{KM}$ denotes the master key of the terminal-key type.
+
+- The terminal key $KMT$ often protects the transfer of short-term **communication keys $KC$** (keys that protect ATM traffic). There is **no restriction on using $KC$ for encryption or decryption**.
+- `InsertKey(KC)` accepts a **clear** $KC$ and returns it encrypted under a particular terminal key, say $KMC$: $E_{KMC}(KC)$.
+- `ReEncrypt(E_KMC(KC), E_KM(KMD))` re-encrypts $KC$ from $KMC$ to another terminal key $KMD$: $E_{KMD}(KC)$.
+
+**The flaw:** the **PIN derivation key $KPD$ and the terminal keys have the same type**, so they are encrypted under the same master key. The VSM cannot tell $E_{KM}(KPD)$ from a terminal key token. The attacker:
+
+$$
+\begin{aligned}
+\texttt{InsertKey}(PAN) &= E_{KMC}(PAN) \\
+\texttt{ReEncrypt}\big(E_{KMC}(PAN),\,E_{KM}(KPD)\big) &= E_{KPD}(PAN) \;\Rightarrow\; \text{PIN}
+\end{aligned}
+$$
+
+The attacker "inserts" the PAN as if it were a communication key, then asks the HSM to re-encrypt it under "terminal key" $KPD$. The result $E_{KPD}(PAN)$ is exactly the value that IBM-3624-style PIN generation decimalises into the customer's PIN.
+
+```mermaid
+sequenceDiagram
+  participant A as Attacker
+  participant H as VSM
+  A->>H: InsertKey(PAN) - PAN posing as a clear comm. key
+  H-->>A: E_KMC(PAN)
+  A->>H: ReEncrypt(E_KMC(PAN), E_KM(KPD)) - KPD posing as terminal key
+  H-->>A: E_KPD(PAN)
+  Note over A: decimalise E_KPD(PAN) to get the customer PIN
+```
+
+<Callout type="tip" title="The lesson the slides emphasise">
+
+**Encrypted data can still be sensitive data.** $E_{KPD}(PAN)$ is a ciphertext, yet it *is* the PIN (up to decimalisation). Also: one key used with two types ("two-time type") breaks key separation.
+
+</Callout>
+
+**Fix:** a separate type (and master key) for PIN derivation keys, so they can never be passed where a terminal key is expected.
+
+Step through both VSM attacks, with and without the fix, to see which command is refused.
+
+<VsmApiAttackLab />
+
+### Meet-in-the-middle attack on key generation
+
+This attack combines **three independent flaws**:
+
+1. poorly designed **key-type separation**;
+2. **no upper limit on key generation** (the HSM generates more than ten thousand keys in a few minutes);
+3. the **small length of single DES keys** (56 bits).
+
+The technique (a time-memory trade-off; the name refers to "meeting" one of many targets, not to the 2DES attack):
+
+1. Ask the HSM to generate $2^{16}$ keys and to encrypt the **same plaintext** (typically a block of binary zeros, the **test vector** that HSMs return as a key check value) under each. Store the $2^{16}$ ciphertexts.
+2. Exhaustively search: for each candidate DES key $k$, encrypt the test vector and **compare against all $2^{16}$ stored ciphertexts at once** (hash table lookup).
+3. Any match means one of the $2^{16}$ keys is found.
+
+<Formula title="Effort of the meet-in-the-middle key search">
+
+$$
+\text{work} \approx \frac{2^{56}}{2^{16}} = 2^{40}
+$$
+
+With $2^{t}$ target keys, the expected search to hit **some** target drops from $2^{56}$ to $2^{56-t}$. The attacker does not care *which* key falls.
+
+</Formula>
+
+Why one key suffices: in the VSM all $2^{16}$ keys can be generated as **terminal keys**, so the compromised key is a terminal key too. Because of the bad type separation, **8 of the 9 key types** can be compromised through it (e.g., by re-encrypting other keys under the known terminal key).
+
+**Prism HSM variant**: an efficient variant **cracks the top-level master key** itself. After each part of the master key is loaded, the HSM returns the test vector encrypted under the current master key, and there is **no limit on entering key parts**. The attacker collects $2^{16}$ encrypted test vectors under $2^{16}$ different master-key values and searches for one of them.
+
+**Fixes:** rate-limit or restrict key generation, use long keys (3DES/AES), and use strong type separation.
+
+### Conjuring keys from nowhere
+
+The attacker gives the HSM a **random value as if it were an encrypted key**, $E_{KM}(K)$. The HSM decrypts it to some random, unknown $K$. If the HSM accepts it, the attacker has "created" a usable key (stored outside the HSM) without any authorised key generation.
+
+- Older HSMs actually *used* this trick as legitimate key generation. Today it is considered an **attack**. Even modern HSMs (IBM 4758 with CCA) were vulnerable.
+- The only check is often **DES parity**: a DES key is stored with **odd parity**, and the least significant bit of each of its 8 bytes is a parity bit. A random decryption has correct parity with probability $1/2^8$ for single DES and $1/2^{16}$ for two-key 3DES (16 bytes). Both are **still achievable** by trial.
+- Such unknown but valid keys then serve as building blocks for **more complicated attacks**.
+
+**Defence:** carefully designed **key formats**, e.g. add a **checksum (integrity value) and a timestamp** before encryption, so a random blob is rejected with overwhelming probability.
+
+### 3DES key binding attack (IBM 4758 CCA)
+
+<Definition term="Two-key 3DES (3DES-2)">
+
+Triple DES with a key $K = (K_1, K_2)$ of 112 bits: $E_K(P) = E_{K_1}(D_{K_2}(E_{K_1}(P)))$. If $K_1 = K_2$ it degenerates to **single DES** under $K_1$.
+
+</Definition>
+
+The flaw: **the two halves of a 3DES key are not bound together**. Each half is encrypted (wrapped) separately, so halves from different keys can be **swapped**. In PKCS#11 terms (slide): export as $E_{KEK}(K) = (E_{KEK}(K_1), E_{KEK}(K_2))$.
+
+Attack steps on the IBM 4758 with CCA:
+
+1. Generate a large number of 3DES-2 keys with **identical halves** ($K_1 = K_2$, effectively single DES).
+2. With the **meet-in-the-middle** attack, find two of them (search space **$2^{41}$**, as stated on the slides).
+3. **Swap halves** of the two cracked keys to build a genuine 3DES key with **different, known halves**. If the generated keys were **export keys**, the new key is an export key too. It can then be used to **export all exportable keys**, which the attacker decrypts.
+4. Variant: swapping a **known half** into a non-exportable key reduces that key's key space from **$2^{112}$ to $2^{56}$**.
+
+**Fix:** bind the halves (wrap the whole 3DES key as one unit with integrity, e.g., a MAC over the key token), and refuse keys with $K_1 = K_2$.
+
+<KeyPoints>
+
+- VSM known-key: `CombineKeyParts` with the same part twice gives $E_{KM}(0)$, so a known terminal key, so export $KPD$, so compute any PIN.
+- VSM two-time type: $KPD$ has the same type as terminal keys. `InsertKey(PAN)` then `ReEncrypt` gives $E_{KPD}(PAN)$ = PIN. Encrypted data is still sensitive.
+- Meet-in-the-middle: $2^{16}$ keys encrypting a test vector, search $2^{56}/2^{16} = 2^{40}$. In the VSM, 8 of 9 types fall. Prism: the master key itself.
+- Conjuring keys: random blob accepted as a key. Parity holds with probability $2^{-8}$ (DES) or $2^{-16}$ (3DES-2). Fix: checksum and timestamp in the key format.
+- 3DES key binding: halves not bound, swapped after MITM ($2^{41}$) gives an export key or a key space cut from $2^{112}$ to $2^{56}$.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-12", "hsm-13", "hsm-14", "hsm-15"]} />
+
+## PIN processing and its attacks
+
+### Terminology
+
+- **PIN**: Personal Identification Number (the slides say "Personal Identity Number"). **PAN**: Primary (personal) Account Number, the card number.
+- **CPB**: Clear PIN Block, the formatted 64-bit block containing the PIN before encryption.
+- **EPB**: Encrypted PIN Block, the CPB encrypted under a PIN encryption key. This is what an ATM sends to the bank.
+
+### IBM 3624 PIN generation and verification
+
+<Definition term="IBM 3624 PIN generation">
+
+The PIN is **derived from validation data** (typically the PAN). (1) The validation data is **encrypted with the PIN derivation key** $KPD$. (2) The result is **truncated** (e.g., to 4 hex digits). (3) It is **decimalised** with a **decimalisation table (DT)** that maps each hex digit 0–F to a decimal digit. The result is the PIN.
+
+</Definition>
+
+<Definition term="IBM 3624 Offset method">
+
+The same computation, but the decimalised result is called the **IPIN (intermediate PIN)**. The customer may **choose** their PIN. The bank stores a **public offset** $= \text{PIN} - \text{IPIN}$ (digit by digit, **mod 10**), typically on the card or in a database.
+
+</Definition>
+
+**Verification uses the same process**: PIN generation is part of PIN verification. The HSM regenerates the PIN from the PAN and compares it with the PIN obtained by decrypting the EPB from the ATM. The **clear PIN is never allowed to be a parameter** of the verification function.
+
+<Callout type="example" title="Worked example: IBM 3624 Offset verification (from the slides)">
+
+Inputs: PIN in the EPB = `7216` (correct PIN typed at the ATM); public offset = `4344`; DT = `0123 4567 8901 2789` (maps hex `0..F`); PAN = `4556 2385 7753 2239`.
+
+1. Encrypt the PAN with $KPD$: `3F7C 2201 00CA 8AB3`.
+2. Truncate to 4 digits: `3F7C`.
+3. Decimalise (`3→3`, `F→9`, `7→7`, `C→2`): IPIN = `3972`.
+4. Add the offset digit-wise mod 10: `3972 + 4344` → `7`, `(9+3) mod 10 = 2`, `(7+4) mod 10 = 1`, `(2+4) = 6` → `7216`.
+5. Decrypt the EPB, compare: `7216 = 7216`, so verification succeeds.
+
+</Callout>
+
+```mermaid
+flowchart LR
+  PAN[PAN] --> ENC["Encrypt with KPD"]
+  ENC --> TR["Truncate to 4 hex digits"]
+  TR --> DEC["Decimalise with DT"]
+  DEC --> IPIN[IPIN]
+  IPIN --> ADD["Add offset mod 10"]
+  OFF[Offset] --> ADD
+  ADD --> CMP{"Equal?"}
+  EPB[EPB from ATM] --> DPIN["Decrypt EPB, extract PIN"]
+  DPIN --> CMP
+  CMP --> R["yes / no"]
+```
+
+### The PIN verification function
+
+A simplified verification command takes these parameters:
+
+1. PIN (CPB) encryption/decryption key;
+2. PIN derivation key, for the PIN generation process;
+3. PIN-block format;
+4. validation data for extracting the PIN from the EPB (e.g., PAN);
+5. the encrypted PIN block (EPB);
+6. the verification method;
+7. a **data array**: decimalisation table, validation data and offset.
+
+The weakness: the **decimalisation table, offset and format are supplied by the caller** and are not checked. The function returns only yes/no, but that one bit per call is an **oracle**.
+
+### Decimalisation table attacks
+
+These attacks are due to **Bond and Zielinski** (and independently **Clulow**), published in 2003.
+
+#### Variant 1: attack with known PINs (find which digits occur)
+
+Assume 4-digit PINs and offset `0000`.
+
+- If the DT is all zeros (`0000 0000 0000 0000`), every generated PIN is `0000`. So the **PIN generation function with a zero DT outputs an EPB of PIN `0000`**. The attacker now owns an EPB they *know* the content of.
+- Let the original table be $D_{orig}$ = `0123 4567 8901 2345`. Define $D_i$ as a **zero table with "1" at the positions where $D_{orig}$ has digit $i$**. Example: $D_5$ = `0000 0100 0000 0001`.
+- Call verification **10 times**, with the EPB of `0000` and $D_0, \dots, D_9$ each time.
+- If digit $i$ does **not** occur in the true IPIN, the "1" in the table is never used, the generated PIN is `0000`, and **verification succeeds**. If it fails, digit $i$ **occurs** in the PIN.
+
+Result: **all PIN digits are found, but not their order**. The PIN space drops from $10^4$ to **at most 36**. The worst case is 4-digit PINs with three different digits: $3^4 - 3\cdot 2^4 + 3\cdot 1 = 36$ arrangements. (Four different digits give $4! = 24$.)
+
+#### Variant 2: extended attack without known PINs (find the positions)
+
+Assume the attacker intercepted a customer's EPB with the correct (unknown) PIN.
+
+- Define $D_i$ as $D_{orig}$ with **$i-1$ written at the positions where $D_{orig}$ has $i$**. Example: $D_5$ = `0123 4467 8901 2344` (the two 5s became 4s).
+- Call verification with the intercepted EPB and $D_i$. If it **fails**, digit $i$ occurs in the IPIN: that IPIN digit dropped by 1.
+- To find **where** it occurs: also **increment single digits of the offset by 1**. When the incremented offset position matches the position of the modified digit, the $-1$ and $+1$ cancel and **verification succeeds again**.
+
+<Callout type="example" title="Worked trace (consistent with the 3624 Offset arithmetic)">
+
+Customer PIN `1492`, offset `1234`, so the IPIN is `0268` (digit-wise `1-1, 4-2, 9-3, 2-4` mod 10). The attacker tests digit 2 with $D_2$ (each 2 in the table becomes 1).
+
+- With $D_2$: IPIN becomes `0168`. Plus `1234` gives `1392` ≠ `1492`. **Fail**, so a 2 occurs.
+- Offset `2234` → `2392`: fail. Offset `1334` → `1492`: **success**. So the 2 is in IPIN position 2, and PIN digit 2 = $2 + 2 = 4$.
+
+The slide shows the same idea in simplified form: with $D_2$ the generated PIN is `1491`, which fails. The offsets `2234, 1334, 1244, 1235` raise single digits (`2491, 1591, …`). Only the last offset succeeds, so the modified digit is the last one.
+
+</Callout>
+
+For a four-digit PIN with all digits different, the slides give **at most 6 calls** of the verification function to place the digits. The first digit needs at most 3 offset trials (the 4th position follows by elimination), the second at most 2, the third at most 1: $3+2+1 = 6$.
+
+Step through both variants below to see the calls the attacker makes and how the PIN space collapses.
+
+<PinDecimalisationLab />
+
+**Fixes:** do not accept the DT as a free parameter (fix it in the HSM or authenticate it with a MAC), check that a DT is a permutation-like mapping covering all digits, and limit and monitor failed verifications.
+
+### PIN block formats
+
+<Definition term="PIN block (clear PIN block format)">
+
+The rule for **padding a PIN into one 64-bit block** (16 hex digits) before it is encrypted with a block cipher in **ECB mode**. Its purpose is to defeat **code-book attacks**: with only $10^4$ possible 4-digit PINs and deterministic ECB, the same PIN would always give the same EPB, and an attacker could build a dictionary EPB → PIN.
+
+</Definition>
+
+Notation: `p` PIN digit, `r` random digit, `x` arbitrary digit (all the same), `F` the hex digit 0xF, `Z` the digit 0x0, `l` the PIN length, `f` either `p` or `F`, `a` PAN digit.
+
+| Format | PIN lengths | Clear PIN block |
+|---|---|---|
+| **ECI-2** | 4 digits | `pppprrrrrrrrrrrr` |
+| **Visa-3** | 4–12 digits | `ppppFxxxxxxxxxxx` |
+| **ANSI X9.8** | 4–12 digits | `P1 xor P2` with `P1 = ZlppppffffffffFF`, `P2 = ZZZZaaaaaaaaaaaa` |
+
+ECI-2 randomises with random padding. Visa-3 is deterministic, so it is code-book prone. **ANSI X9.8** (the ISO 9564 format 0 block) XORs the PIN field with **12 PAN digits**, so the same PIN gives different blocks for different accounts.
+
+### ANSI X9.8 attack
+
+The **translation and verification functions** take a key $K$, an EPB and a **PAN** as input. They decrypt the EPB, XOR with $P_2$ built from the given PAN, and extract the PIN:
+
+$$
+CPB \oplus P_2 = \texttt{04ppppFFFFFFFFFF} \;\Rightarrow\; \text{PIN} = \texttt{pppp}
+$$
+
+Extraction **checks that PIN digits are in 0–9** (otherwise it fails). Now the attacker supplies a **modified PAN**: a digit changed by XOR with $x$:
+
+$$
+P_2' = P_2 \oplus \texttt{0000x00000000000}, \qquad CPB \oplus P_2' = \texttt{04ppppFFFFFFFFFF} \oplus \texttt{0000x00000000000}
+$$
+
+So the extracted PIN is `pppp xor 00x0`. **If $p \oplus x < 10$ the function succeeds, otherwise it fails.** Trying $x = 0, \dots, 15$ gives a pass/fail pattern that depends on $p$.
+
+<Callout type="example" title="Pass/fail pattern for p = 8 or 9">
+
+$x = 0..15$: $8 \oplus x$ = 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, …, 7, so the pattern is `PPFFFFFFPPPPPPPP`. For $p = 9$: 9, 8, 11, 10, … gives **the same pattern**. Flipping $x$'s lowest bit only swaps $p$ and $p \oplus 1$. The attacker therefore learns $p$ **up to its lowest bit**: $p \in \{p,\; p \oplus 1\}$.
+
+</Callout>
+
+Limits and result:
+
+- In 4-digit ANSI X9.8, `P1 = Zlpppp FFFFFFFFFF` and `P2 = ZZZZ aaaaaaaaaaaa`. **PAN digits overlap only PIN digits 3 and 4.** So **only the last two PIN digits can be attacked**.
+- Each attacked digit drops from 10 to 2 candidates: $10 \cdot 10 \cdot 2 \cdot 2 = 400$. The **PIN space drops from $10^4$ to 400**.
+- The attack can be **extended to all PIN digits** by clever manipulation of input/output PIN-block formats (translation into other formats).
+
+**Fix:** never let the caller supply the PAN independently of the EPB for extraction; bind the PAN to the request (e.g., MAC it), limit translations between formats.
+
+### EMV secure messaging attack (IBM CCA)
+
+IBM CCA was extended to support **EMV** (chip-card payments). **Secure messaging** is EMV's form of **key export**: a key is inserted into a message that is then encrypted for the card. The related control vector is `SECMSG`.
+
+- Many message formats exist (different card manufacturers). The **message template** is a **block-aligned plaintext**. An **offset pointer** says where in the template the key is placed, and it **may be non-block-aligned**.
+- **Encryption oracle**: in ECB and CBC without padding the ciphertext can be **truncated** (drop the last block). Extend the template by a zero block, put the key in it (offset into that block), then cut the last ciphertext block. What remains is the **encryption of an arbitrary template**. So the HSM encrypts attacker-chosen data under the `SECMSG` key.
+
+Cracking an exportable key $KE$ byte by byte (2-block example, 8-byte blocks):
+
+1. Build **256 templates** `0x00000000000000xx`, `xx` = `00`..`ff`, and encrypt them with the oracle. Store the 256 ciphertexts.
+2. Call the export with a **zero template, offset 7**, and key $KE$. Block 1 is now `00…00 ‖ first byte of KE`, and the rest of $KE$ is in block 2.
+3. **Compare the first ciphertext block with the 256 stored ciphertexts.** The match gives the first key byte `uu`.
+4. New 256 templates `0x000000000000uuxx`, export with **offset 6**: the match gives byte 2, and so on.
+
+<Formula title="Cost of the EMV offset attack">
+
+$$
+\text{queries} \le k \cdot 256 \quad\text{for a } k\text{-byte key}
+$$
+
+For example, a 16-byte (double-length 3DES) key needs at most $16 \cdot 256 = 4096$ oracle encryptions. That is a brute force of 8 bits at a time instead of 128 bits at once.
+
+</Formula>
+
+**Fixes:** block-aligned offsets only, padding and MACs that prevent truncation, separate keys for data encryption and key export.
+
+<KeyPoints>
+
+- 3624: PIN = decimalise(truncate($E_{KPD}$(PAN))) (+ offset mod 10). Verification recomputes and compares with the decrypted EPB. The clear PIN is never a parameter.
+- DT attack: caller-chosen table. Known-PIN variant: 10 calls show which digits occur, $10^4 \to 36$ (worst case). The extended variant ($i\to i-1$ plus offset increments) finds positions: ≤ 6 calls for 4 distinct digits.
+- PIN blocks stop code-book attacks on ECB: ECI-2 (random pad), Visa-3 (F pad), ANSI X9.8 (PIN field XOR PAN field).
+- ANSI X9.8: modified PAN gives a pass/fail pattern, $p$ known up to the low bit. Only the last 2 digits, $10^4 \to 400$.
+- EMV `SECMSG`: truncation gives an encryption oracle, and non-aligned offsets leak one key byte per ≤256 queries. $k$-byte key: $k\cdot 256$.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-16", "hsm-17", "hsm-18", "hsm-19"]} />
+
+## PKCS#11 and its attacks
+
+### The PKCS#11 (Cryptoki) object model
+
+**PKCS #11** ("Cryptoki", from *cryptographic token interface*) was published by **RSA Laboratories** as one of the Public-Key Cryptography Standards. It is now maintained by **OASIS**. It is a C API through which applications use smart cards, USB tokens and HSMs in a vendor-neutral way. The lecture's key criticism: it is **"only a set of functions", designed for one-user tokens**. It defines *what* each call does, but **leaves the security policy** (which attribute combinations are allowed) largely to implementations.
+
+<Definition term="Slot / token">
+
+A **slot** is a logical reader or port through which a device can be connected. A **token** is the cryptographic device present in a slot (smart card, HSM partition). It holds objects and performs operations.
+
+</Definition>
+
+<Definition term="Session">
+
+A logical connection between an application and a token (`C_OpenSession`). It can be read-only or read/write. Users authenticate with `C_Login` with a PIN in one of two main roles: **Security Officer (SO)**, who initialises the token and sets the user PIN, and **normal User**, who uses the keys.
+
+</Definition>
+
+<Definition term="Object and attribute">
+
+Everything on a token is an **object** (data, certificate, public, private or secret key) referenced by a **handle**, never by its value. Each object is a set of **attributes** (`CKA_...`). Attributes say what the object is and **what it may be used for**. **Token objects** (`CKA_TOKEN = true`) persist. **Session objects** disappear when the session closes.
+
+</Definition>
+
+The attributes that matter for security:
+
+| Attribute | Meaning |
+|---|---|
+| `CKA_SENSITIVE` | The key value can **never be revealed in plaintext** (`C_GetAttributeValue` on `CKA_VALUE` fails). Once true, it cannot be set back to false. |
+| `CKA_EXTRACTABLE` | The key **may be exported wrapped** (`C_WrapKey`). If false it cannot leave the token at all. Once false, it cannot be set back to true. |
+| `CKA_WRAP` / `CKA_UNWRAP` | The key may wrap or unwrap other keys. |
+| `CKA_ENCRYPT` / `CKA_DECRYPT` | The key may encrypt or decrypt data. |
+| `CKA_SIGN` / `CKA_VERIFY` | The key may sign or verify. |
+| `CKA_DERIVE` | Other keys may be derived from this key (`C_DeriveKey`). |
+| `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` | Read-only history flags: the key was *always* sensitive / *never* extractable. |
+| `CKA_TRUSTED`, `CKA_WRAP_WITH_TRUSTED` | A key marked `CKA_WRAP_WITH_TRUSTED` may be wrapped **only** by wrapping keys marked `CKA_TRUSTED` (set by the SO). |
+
+Typical calls: `C_GenerateKey`, `C_Encrypt`/`C_Decrypt`, `C_Sign`/`C_Verify`, `C_WrapKey`/`C_UnwrapKey`, `C_DeriveKey`, `C_CreateObject`, `C_GetAttributeValue`, `C_SetAttributeValue`. Algorithms are selected by **mechanisms** (`CKM_...`).
+
+<Compare title="CKA_SENSITIVE vs CKA_EXTRACTABLE" left="CKA_SENSITIVE = true" right="CKA_EXTRACTABLE = false" rows={[
+  ["Forbids", "Reading the key **in plaintext** from the token", "Exporting the key **at all**, even wrapped"],
+  ["Still allowed", "Export **wrapped** under another key (if extractable)", "Use inside the token (encrypt, sign…)"],
+  ["One-way change", "false → true only", "true → false only"],
+  ["Typical use", "Keys to be backed up or transported encrypted", "Keys that must never leave the device"],
+]} />
+
+### The key separation (wrap/decrypt) attack
+
+This is the classic PKCS#11 attack, published by **Jolyon Clulow (2003)**. The slides call it a **conflicting setting of key properties: key encrypt vs. data decrypt**.
+
+Setting: a **sensitive, extractable** target key $S$ (its value must never be seen in plaintext), and a key $K$ whose attributes allow **both** `CKA_WRAP` and `CKA_DECRYPT`. These may be set at generation or changed later via `C_SetAttributeValue`.
+
+```mermaid
+sequenceDiagram
+  participant A as Attacker with user PIN
+  participant T as PKCS 11 token
+  A->>T: C_GenerateKey - K with CKA_WRAP and CKA_DECRYPT
+  T-->>A: handle hK
+  A->>T: C_WrapKey(hK, hS)
+  T-->>A: c = E_K(S)
+  A->>T: C_Decrypt(hK, c)
+  Note over T: c looks like ordinary data
+  T-->>A: S in plaintext
+  Note over A: CKA_SENSITIVE of S defeated
+```
+
+1. `C_WrapKey(K, S)` gives $c = E_K(S)$. This is allowed because $S$ is extractable and $K$ can wrap.
+2. `C_Decrypt(K, c)` gives $D_K(c) = S$. This is allowed because $K$ can decrypt data, and the token cannot tell that $c$ is a wrapped key.
+
+The **dual variant** uses **encrypt + unwrap**. The attacker encrypts a key value *they know*, $E_K(k')$, with `C_Encrypt`, then `C_UnwrapKey` imports it as a key whose value they know (e.g., as a new wrapping key, which then exports other keys).
+
+**Fixes:**
+
+- **Key separation**: forbid a key from having both a key-management role (`CKA_WRAP`/`CKA_UNWRAP`) and a data role (`CKA_ENCRYPT`/`CKA_DECRYPT`). Make such attributes **sticky** so they cannot be changed later via `C_SetAttributeValue`.
+- Wrap sensitive keys only with **trusted** keys (`CKA_WRAP_WITH_TRUSTED` + `CKA_TRUSTED`), or make critical keys **non-extractable**.
+- Bind the attributes to the wrapped key (authenticated wrapping), so unwrapping restores the same policy.
+
+<Callout type="exam" title="Exam: trace the wrap/decrypt attack and fix it">
+
+A typical sub-question: "A PKCS#11 key has both `CKA_WRAP` and `CKA_DECRYPT`. Show how to obtain a sensitive key." Answer in two calls: `C_WrapKey(K,S) → E_K(S)`, then `C_Decrypt(K, E_K(S)) → S`. Fix: key separation, so wrap and decrypt are never set on the same key (sticky attributes), or wrap only with trusted keys.
+
+</Callout>
+
+Try the attack yourself: toggle the attributes and fixes, then step through the calls.
+
+<Pkcs11WrapDecryptLab />
+
+### Other PKCS#11 symmetric-key attacks (from the slides)
+
+- **3DES key binding attack**: a 3DES-2 key $K = (K_1, K_2)$ exported as $E_{KEK}(K) = (E_{KEK}(K_1), E_{KEK}(K_2))$. The halves are wrapped independently (ECB-like), so they can be **swapped or replaced**, and each 56-bit half can be attacked separately.
+- **Weaker key / algorithm attack**: wrap a strong key under a **short key**, e.g. RC2 (40 bits) or DES (56 bits). Brute-force the weak wrapping key, then unwrap the strong one. The strength of the export equals the weakest wrapping key.
+- **Related key attack** on 3-key 3DES: let $K_1 = (K_A, K_B, K_C)$ and $K_2 = (K_A \oplus \Delta, K_B, K_C)$ (the token may let the attacker derive such a related key). Encrypt $P$ under $K_1$ and decrypt under $K_2$:
+
+<Formula title="Related-key cancellation in 3DES (EDE)">
+
+$$
+P' = D_{K_A \oplus \Delta}\Big(E_{K_B}\big(D_{K_C}(E_{K_C}(D_{K_B}(E_{K_A}(P))))\big)\Big) = D_{K_A \oplus \Delta}\big(E_{K_A}(P)\big)
+$$
+
+The inner layers cancel, so the relation between $P$ and $P'$ depends **only on $K_A$** (with known $\Delta$). $K_A$ can be found by single-DES brute force ($2^{56}$) and the remaining parts attacked separately. The 168-bit key falls piece by piece.
+
+</Formula>
+
+- **Reduced key space attack**: `C_DeriveKey()` can create a new key from a **successive series of bits** of an existing key. The attacker derives a **40-bit RC2 key** from a **56-bit DES key**, brute-forces the 40 bits, and then the remaining **16 bits** of the DES key. Total about $2^{40} + 2^{16}$ instead of $2^{56}$.
+
+### Public-key API attacks
+
+- **Small public exponent with no padding.** If a token wraps a short symmetric key $k$ with **raw RSA** (no padding) and a small exponent like $e=3$, and $k^3 < n$, then $c = k^3$ over the integers. An ordinary **integer cube root** gives $k$.
+- **Trojan public key / wrapped key attack.** The attacker imports **their own public key** (whose private key they hold) and marks it as a wrapping key, then wraps sensitive extractable keys under it and decrypts them offline. Fix: only **trusted** wrapping keys (`CKA_WRAP_WITH_TRUSTED`).
+- **Private key modification attack.** A wrapped (encrypted) private key without integrity protection can be **modified** by the attacker. When the token then computes with the altered key, the outputs leak information about the original key. Fix: authenticated key wrapping (integrity over the whole key blob).
+
+### Formal verification
+
+The slides conclude that **formal verification can reveal "pure" API attacks**: model the API as a protocol with an attacker who may call any command, and let a model checker search for a call sequence that reaches "attacker knows sensitive key". Graham Steel's research group built such tools. For example, the Tookan tool (Bortolozzo, Centenaro, Focardi, Steel, 2010) reverse-engineers a real token's configuration and finds attacks on it automatically.
+
+<KeyPoints>
+
+- PKCS#11 = Cryptoki: slots → tokens → sessions (SO / User login) → objects referenced by handles, with attributes. "Only a set of functions for one-user tokens": the policy is left open.
+- `CKA_SENSITIVE`: never in plaintext. `CKA_EXTRACTABLE`: may be wrapped out. Both one-way.
+- Wrap/decrypt: `C_WrapKey(K,S)` then `C_Decrypt(K,·)` reveals $S$. Dual: encrypt + unwrap imports a known key. Fix: separate roles, sticky attributes, trusted wrapping keys.
+- Other attacks: unbound 3DES halves, weak wrapping key (RC2-40, DES), related key ($K_A \oplus \Delta$ cancels to single DES), reduced key space via `C_DeriveKey` (56 → 40 + 16).
+- Public key: raw RSA with small $e$ (cube root), Trojan public key, private key modification. Formal verification finds API attacks.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-20", "hsm-21", "hsm-22", "hsm-23"]} />
+
+## TPM: Trusted Platform Module
+
+The slides list the **Infineon TPM chip** among single-chip secure devices and note that standard **TPMs, smart cards and (U)SIMs are not powerful enough** for heavy crypto: they offer **secure storage and simpler crypto operations**. This section explains the TPM concepts named in the chapter title. It goes beyond the lecture slides, so use it as background and stick to the slide facts at the exam.
+
+<Definition term="Trusted Platform Module (TPM)">
+
+A small, cheap secure chip (or firmware implementation) on a PC or server motherboard, specified by the **Trusted Computing Group (TCG)** (versions 1.2 and 2.0). It provides a hardware RNG, protected key storage, **Platform Configuration Registers (PCRs)** for recording the boot state, **sealing**, and **attestation**. Unlike an HSM it is **not a crypto accelerator**: it is a **root of trust** for one platform.
+
+</Definition>
+
+### PCRs and the extend operation
+
+<Definition term="Platform Configuration Register (PCR)">
+
+A register inside the TPM that holds a hash value. It **cannot be written directly**. It can only be **extended**, and (apart from a few special resettable PCRs) it is reset only when the platform resets. PC TPMs typically have 24 PCRs.
+
+</Definition>
+
+<Formula title="PCR extend">
+
+$$
+PCR_{\text{new}} = H\big(PCR_{\text{old}} \,\Vert\, m\big)
+$$
+
+$m$ is the measurement (hash) of the next component to be run. Because $H$ is one-way and collision resistant, the final PCR value commits to the **whole ordered sequence** of measurements. Malware cannot "undo" its measurement or set the PCR to a chosen value: that would require a preimage of $H$.
+
+</Formula>
+
+### Measured boot vs secure boot
+
+```mermaid
+flowchart LR
+  CRTM["CRTM: immutable boot code"] -->|measure and extend| FW[Firmware]
+  FW -->|measure and extend| BL[Bootloader]
+  BL -->|measure and extend| OS["OS kernel"]
+  OS -->|measure and extend| APP[Applications]
+```
+
+Each stage **measures (hashes) the next stage and extends a PCR before handing over control**. The chain starts at the **Core Root of Trust for Measurement (CRTM)**, code that must be trusted and immutable.
+
+<Compare title="Measured boot vs secure boot" left="Measured boot (TPM)" right="Secure boot (e.g., UEFI Secure Boot)" rows={[
+  ["What it does", "**Records** hashes of every stage into PCRs", "**Verifies signatures** of each stage before running it"],
+  ["Bad component", "Still runs, but the PCRs show it", "Refused, so boot stops"],
+  ["Benefit", "Enables sealing and remote attestation (proof of state)", "Prevents unauthorised code from running"],
+  ["Together", "Proves which code ran", "Enforces that only signed code runs (often both are used)"],
+]} />
+
+### Sealing
+
+<Definition term="Sealing">
+
+Encrypting data under a TPM storage key **bound to specified PCR values**. The TPM will **unseal** (decrypt) it only if the current PCRs equal those values, i.e. only on the same platform booted into the same software state. Example: a disk-encryption key (BitLocker) that is released only if the boot chain is unmodified.
+
+</Definition>
+
+### Attestation and TPM keys
+
+<Definition term="Endorsement Key (EK)">
+
+A unique key pair embedded in the TPM, typically at manufacture, with an **EK certificate** from the manufacturer. It proves "this is a genuine TPM". Because it uniquely identifies the TPM, it is privacy-sensitive and is **not used to sign** platform state directly.
+
+</Definition>
+
+<Definition term="Attestation key (AK / AIK)">
+
+A signing key created inside the TPM and certified as belonging to a genuine TPM (via the EK, e.g., through a Privacy CA). It signs **quotes**. In TPM 1.2 it is called the Attestation Identity Key (AIK).
+
+</Definition>
+
+<Definition term="Remote attestation (quote)">
+
+The verifier sends a fresh **nonce**. The TPM returns $\text{Sign}_{AK}(\text{selected PCR values}, \text{nonce})$ together with the **measurement log**. The verifier checks the signature and AK certificate, replays the log to recompute the PCRs, and compares them with known-good values. The nonce prevents **replay** of an old quote.
+
+</Definition>
+
+The **Storage Root Key (SRK)** is the root of the TPM's key hierarchy. It never leaves the TPM. Other TPM keys are stored outside, **wrapped under the SRK**, which is the same "top-level key inside, the rest wrapped outside" idea as in HSMs.
+
+<Compare title="HSM vs TPM" left="HSM" right="TPM" rows={[
+  ["Purpose", "Protect and use many keys for applications (banks, CAs)", "Root of trust for **one** platform: measure boot, seal, attest"],
+  ["Performance", "High (accelerators)", "Low (secure storage, simple crypto)"],
+  ["Physical protection", "Up to FIPS 140 Level 3/4 (detection + response)", "Chip-level tamper resistance, cheap"],
+  ["Cost / form", "Expensive PCI card or network appliance", "Cheap chip or firmware on every motherboard"],
+]} />
+
+<KeyPoints>
+
+- TPM: cheap platform chip, root of trust. Secure storage and simple crypto only (slides: "not powerful enough").
+- PCR extend: $PCR \leftarrow H(PCR \Vert m)$. It cannot be set, only extended, and it commits to the ordered chain.
+- Measured boot records, secure boot enforces. Sealing releases data only for given PCR values.
+- EK = TPM identity (manufacturer-certified). AK/AIK signs quotes. Quote = Sign(PCRs, nonce). SRK = storage root, other keys wrapped under it.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-24", "hsm-25"]} />
+
+## New challenges: cloud, web, mobile
+
+The slides list new challenges: **e-commerce and multi-party APIs**, **cloud HSMs**, **mobile devices with "HSMs"**, and **portable HSMs**.
+
+### Web and cloud application APIs
+
+Hybrid web applications combine APIs of several services (maps, search, **payment**). **Cashier-as-a-Service (CaaS)** providers such as **PayPal, Amazon Payments and Google Checkout** act as trusted third parties in e-commerce. Wang, Chen et al. ("How to Shop for Free Online") found **several logic flaws** in merchant applications and CaaS providers. Their interaction goes through several API calls, and the flaws allowed **manipulating prices, shopping for free after paying for one item, or avoiding payment completely**.
+
+Why it is hard:
+
+- **Tri-lateral interaction** (shopper, merchant, CaaS) is **much harder than bi-lateral** client–server. Each party has only a **partial view** of the transaction. Scenarios with more parties (e.g., e-auctions) will be even more error-prone.
+- **Diverse adversary roles**: the APIs are **public**, and the attacker may be a shopper or a merchant.
+- **Confusion in coordination**: the CaaS gives only a **vague description** of its operations, and the parties misunderstand which security assurances the others give.
+
+The slide's question: **"Are attacks on cloud HSMs next in line?"**
+
+<Definition term="Cloud HSM">
+
+An HSM operated by a cloud provider and offered **"as a service"** (e.g., AWS CloudHSM, Azure Managed HSM, Google Cloud HSM). The customer accesses it over the network through standard APIs (often PKCS#11). The physical, environmental and operational security is the provider's job. The customer must trust the provider's procedures and certifications, and the **API remains the attack surface**.
+
+</Definition>
+
+### Mobile and portable crypto modules
+
+- Smartphones can contain **embedded or even portable HSMs**. **Hundreds of third-party apps** offer security features based on crypto and on OS security policies, and **advertise well-known crypto APIs** to gain user trust.
+- Vulnerabilities typically come from **misunderstanding the security policies**. Assembling crypto primitives securely is not easy, and individual crypto properties can easily be broken **even if the CryptoAPI itself is used correctly**.
+- **Standard TPM / smart card / (U)SIM are not powerful enough**: just secure storage and simpler crypto. Hence **special coprocessors inside mobile devices** that can protect and process more complex crypto and **biometric data** (fingerprint, face).
+- **External pluggable tokens/HSMs**: **YubiKey** (USB/NFC) and **YubiHSM** (USB).
+
+<Callout type="history" title="YubiHSM 0.9.8 beta API attacks">
+
+Künnemann and Steel ("YubiSecure? Formal Security Analysis Results for the Yubikey and YubiHSM") found API attacks on **YubiHSM 0.9.8 beta**. **All working keys stored in "AEAD blocks" can leak** to an attacker with access to the server(s), using the commands `AES_ECB_BLOCK_ENCRYPT` and the `YSM_AEAD` generating commands (given access to the right key handles). Small, modern devices repeat the old lesson: a raw block-encryption command next to key-protecting commands under the same key is an oracle.
+
+</Callout>
+
+<KeyPoints>
+
+- CaaS (PayPal, Amazon Payments, Google Checkout): tri-lateral logic flaws let attackers change prices or skip payment. Each party has a partial view, the APIs are public, and the descriptions are vague.
+- Cloud HSM = HSM as a service. The provider handles physical and environmental security, and the API is still the attack surface.
+- Mobile: misuse of correct crypto APIs. TPM/SC/SIM are too weak, so dedicated coprocessors handle biometrics. YubiKey/YubiHSM. YubiHSM 0.9.8 beta leaked AEAD-protected keys via `AES_ECB_BLOCK_ENCRYPT`.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-26"]} />
+
+## Certification: FIPS 140 and Common Criteria
+
+<Definition term="FIPS 140">
+
+The US NIST standard (Federal Information Processing Standard) for the **security requirements of cryptographic modules**: their **design and implementation**. Modules are tested by accredited labs under the CMVP (Cryptographic Module Validation Program). **FIPS 140-1** (11 Jan 1994), **FIPS 140-2** (25 May 2001), **FIPS 140-3** (approved 22 Mar 2019, supersedes 140-2).
+
+</Definition>
+
+### The 11 areas of FIPS 140-2
+
+The module is tested and **rated independently in each of 11 areas**: cryptographic module specification; module ports and interfaces; roles, services and authentication; finite state model; physical security; operational environment; cryptographic key management; EMI/EMC; self-tests; design assurance; mitigation of other attacks. The results give **4 overall security levels (Level 4 = best)**.
+
+### The four levels
+
+| Level | Physical security | Authentication | Slide example |
+|---|---|---|---|
+| **1** | **None** required (production-grade equipment); at least one approved security function | — (logical separation of roles) | **Crypto software** on a normal computer |
+| **2** | **Tamper evidence** (locks, seals, coatings) | **Role-based** | **Smart card**; the OS must be evaluated under **Common Criteria** (EAL2) |
+| **3** | **Tamper detection and response** (covers, doors) | **Identity-based** | **Chrysalis-ITS Luna CA3** |
+| **4** | Detection + response envelope **plus environmental failure protection or testing (EFP/EFT)** | Identity-based | **IBM 4758**, **IBM PCIXCC** |
+
+More detail from the "FIPS 140-2 in detail" table:
+
+- **Roles and authentication**: the detailed table allows **role-based or identity-based** authentication at Level 2 and requires **identity-based** authentication at Levels 3–4.
+- **Ports and interfaces**: at Levels 3–4, data ports for unprotected critical security parameters must be **logically or physically separated** from other ports.
+- **Operational environment**: Level 2 requires the OS to be evaluated at **EAL2**, Level 3 at **EAL3** plus a trusted path, Level 4 at **EAL4**.
+- **Key management**: at Levels 1–2 manually entered keys may be in plaintext. At Levels 3–4 they must be **entered encrypted or with split knowledge** (cf. the VSM's key parts).
+- **EMI/EMC**: FCC Part 15 Class A (business use) at Levels 1–2, Class B (home use) at Levels 3–4.
+- **Self-tests** (all levels): power-up tests (algorithm tests, software/firmware integrity, critical functions) and conditional tests.
+- **Design assurance**: Level 4 requires a **formal model** and informal proofs (pre- and postconditions).
+
+<Callout type="exam" title="Remember the physical-security ladder">
+
+**1** none, **2** tamper **evidence** + role-based authentication, **3** tamper **detection and response** + identity-based authentication, **4** + **environmental failure protection/testing** (protection against voltage and temperature outside the normal range). Examples: software, smart card, Luna CA3, IBM 4758.
+
+</Callout>
+
+<Definition term="Environmental failure protection (EFP) / testing (EFT)">
+
+At Level 4 the module must withstand or detect **operation outside its normal environmental range** (voltage, temperature). An attacker who drives the device out of range (e.g., freezing memory, glitching power) must not be able to compromise it. The module either **zeroises its keys (EFP)** or is **tested** to show that such conditions do not compromise security (EFT).
+
+</Definition>
+
+### FIPS 140-3: drafts and the final standard
+
+<Timeline items={[
+  { year: "1994", title: "FIPS 140-1", text: "Published 11 Jan 1994." },
+  { year: "2001", title: "FIPS 140-2", text: "Published 25 May 2001. 11 areas, 4 levels." },
+  { year: "2007", title: "FIPS 140-3 first draft", text: "13 Jul 2007: all 11 areas redefined, **fifth security level** added, new physical & software security area, protection against non-invasive attacks." },
+  { year: "2009", title: "FIPS 140-3 second draft", text: "11 Dec 2009: **back to 4 levels**, firmware modules reintroduced, software modules capped at **Level 2**, formal model at Level 4 removed. Comment deadline 11 Mar 2010." },
+  { year: "2019", title: "FIPS 140-3 approved", text: "22 Mar 2019: supersedes FIPS 140-2 and references **ISO/IEC 19790:2012** (requirements) and **ISO/IEC 24759:2017** (testing)." },
+]} />
+
+**First draft (2007), most important changes**, by level:
+
+- **Authentication**: (1) definition of roles and services; (2) role- or identity-based; (3) identity-based operator authentication; (4, 5) **two-factor** authentication.
+- **Non-invasive attacks**: (1, 2) no requirements; (3) protection against **timing analysis**; (4) against **simple/differential power analysis**; (5) against **electromagnetic emanation**.
+- **Self-tests**: continuous **RBG** (random bit generator) testing, RBG entropy source test.
+
+**Second draft (2009)**, based on comments: reverts to 4 levels; reintroduces the **firmware cryptographic module** (with requirements); **limits software modules to Level 2**; **removes the formal model requirement at Level 4**; requires mitigation of non-invasive attacks at higher levels; modified power-on self-test conditions and strengthened integrity testing.
+
+**Final FIPS 140-3 (2019)**: the management changed. Instead of containing the requirements, FIPS 140-3 **references ISO/IEC 19790:2012(E)**, and testing follows **ISO/IEC 24759:2017(E)**. NIST publishes the details as **SP 800-140x** (drafts on the slide):
+
+| NIST SP | Title | ISO/IEC 19790 | ISO/IEC 24759 |
+|---|---|---|---|
+| SP 800-140 | FIPS 140-3 Derived Test Requirements (DTR) | — | §6.1–§6.12 |
+| SP 800-140A | CMVP Documentation Requirements | Annex A | §6.13 |
+| SP 800-140B | CMVP Security Policy Requirements | Annex B | §6.14 |
+| SP 800-140C | CMVP Approved Security Functions | Annex C | §6.15 |
+| SP 800-140D | CMVP Approved Sensitive Security Parameter Generation and Establishment Methods | Annex D | §6.16 |
+| SP 800-140E | CMVP Approved Authentication Mechanisms | Annex E | §6.17 |
+| SP 800-140F | CMVP Approved Non-Invasive Attack Mitigation Test Metrics | Annex F | §6.18 |
+
+The transition timeline figure on the slide: FIPS 140-3 became **effective 6 months after approval**, **testing under 140-3 began 18 months after approval**, and FIPS 140-2 testing ends at a later date.
+
+**A few major technical changes in FIPS 140-3:**
+
+- **"Normal" vs "Degraded" mode**: degraded operation is a mode where only a **subset** of algorithms, security functions, services or processes is available after **reconfiguration from an error state**.
+- **Explicit interface definitions**, including a new **control output interface** (commands sent to other modules, or commands that indicate the module's status).
+- **Self-initiated cryptographic output**: the module performs crypto operations **without an external operator request** (e.g., an automatic IPsec tunnel at startup).
+- **Disjoint vs encompassing signatures** (for integrity of the module's code).
+- **Non-invasive security requirements** introduced (e.g., **SPA, DPA**).
+- Better and more explicit **self-tests**, including new ones (e.g., **fault detection**).
+- Completely rewritten **"Lifecycle Assurance and Vendor Testing"**: best practices across design, development, operation and **end of life** of the module.
+
+<Compare title="FIPS 140-2 vs FIPS 140-3" left="FIPS 140-2 (2001)" right="FIPS 140-3 (2019)" rows={[
+  ["Requirements", "Contained in the FIPS document itself", "References **ISO/IEC 19790:2012**; testing per **ISO/IEC 24759:2017**; details in SP 800-140x"],
+  ["Levels", "4", "4 (the 5-level idea of the 2007 draft was dropped)"],
+  ["Non-invasive attacks (SPA/DPA)", "Only under 'mitigation of other attacks' (no testable requirements)", "Explicit requirements"],
+  ["New concepts", "—", "Degraded mode, control output interface, self-initiated crypto output, lifecycle assurance"],
+]} />
+
+### Common Criteria
+
+<Definition term="Common Criteria (CC)">
+
+An international standard (**ISO/IEC 15408**) for evaluating the security of IT products. A product (the *target of evaluation*) is evaluated against a **Protection Profile (PP)** or Security Target at an **Evaluation Assurance Level EAL1–EAL7**. Higher EAL means more rigorous evaluation of design and testing, *not* automatically a "more secure" product. FIPS 140-2 uses CC evaluations of the **operating environment** (EAL2/3/4 for Levels 2/3/4).
+
+</Definition>
+
+<Compare title="FIPS 140 vs Common Criteria" left="FIPS 140-2/3" right="Common Criteria" rows={[
+  ["Scope", "Cryptographic modules only", "Any IT product"],
+  ["Scale", "Security Levels 1–4", "EAL1–EAL7 against a protection profile"],
+  ["What is fixed", "Same requirement areas for every module", "Requirements depend on the chosen PP / Security Target"],
+  ["Origin", "US NIST (CMVP, with Canada)", "International, ISO/IEC 15408"],
+]} />
+
+<Callout type="warning" title="Interpreting certifications">
+
+The lecture warns that **standardisation is very slow and interpreting HSM certifications can be tricky**. A certificate covers a specific module version, configuration and **security policy**. A FIPS 140 Level 3 HSM can still be vulnerable to an **API attack** if it is configured with a dangerous API policy (e.g., wrap+decrypt keys).
+
+</Callout>
+
+<KeyPoints>
+
+- FIPS 140-1 (1994), 140-2 (2001), 140-3 (2019, references ISO/IEC 19790:2012 + 24759:2017, SP 800-140x).
+- 11 areas, each rated, 4 levels. L1 none / software. L2 tamper evidence, role-based, CC-evaluated OS / smart card. L3 detection + response, identity-based / Luna CA3. L4 + EFP/EFT / IBM 4758.
+- 140-3 drafts: 2007 five levels + non-invasive requirements by level. 2009 back to 4, software capped at L2, no formal model at L4.
+- 140-3 changes: degraded mode, control output interface, self-initiated output, SPA/DPA requirements, fault-detection self-tests, lifecycle assurance.
+- Common Criteria: ISO/IEC 15408, EAL1–7, protection profiles.
+
+</KeyPoints>
+
+<Quiz ids={["hsm-27", "hsm-28", "hsm-29"]} />
+
+## Conclusions of the lecture
+
+- Secure hardware (HSMs, TPMs, tokens) has **limited functionality**. That makes it **easier to verify**, so security is better than on multipurpose hardware. **Dedicated circuits** make it **faster** than software.
+- Secure hardware **does not guarantee absolute security**: any secure hardware can be reverse-engineered. The **main reason to use it is the increased cost of an attack**.
+- **Bad design and integration of APIs lead to attacks**, and this is still current:
+  - the security of current banking APIs is **really bad with respect to insider attacks**;
+  - the **number of (banking) standards** implemented ensures interoperability but **also causes errors**;
+  - **non-banking APIs are vulnerable too**: implementing crypto operations and protocols well is very hard.
+- Standardisation is **very slow**, and interpreting HSM certifications can be **tricky**.
+
+<Callout type="exam" title="Open-question pattern: 'Is an HSM enough?'">
+
+No. An HSM protects keys against extraction from storage, but if the **API** lets an insider combine commands (e.g., same key part twice, wrap then decrypt, attacker-chosen decimalisation table), keys or PINs leak without any physical attack. The HSM raises the cost of attack but must be paired with a well-designed API policy (key typing and separation, parameter checking, integrity of key blobs).
+
+</Callout>
+
+## Exam cheat sheet
+
+**Why HSM.** Keys in RAM/disk leak (privileged users, swap, backups, bad deletion). HSM = keys generated, stored and used inside a tamper-protected boundary. The host gets results and handles. Origin: 1970s VISA ATM network (banks distrust staff and customers), then CAs (policy + PK acceleration), then everyone, now cloud HSM "as a service". **Security never absolute: it raises the cost of attack.**
+
+**Form factors.** Multi-chip: IBM 4758, IBM PCI-X, SafeNet PSO/PSG. Single-chip: smart cards (Gemalto), SafeNet iKey, Dallas iButton, Infineon TPM, VeriChip RFID, MIFARE, Czech ID/ISIC/passport.
+
+**Architecture.** von Neumann + physical protection (steel, epoxy, sensors) + TRNG (keys, padding, side-channel countermeasures) + sym/asym accelerators + battery-backed **NVRAM (master key)** − restricted I/O. Limited functionality → easier verification.
+
+**Attacks on HSMs.** Physical, side-channel, API (DoS ignored).
+
+**4 security categories.** Physical (tamper **evidence** = shows afterwards; **resistance** = only to a level; **detection** = sensors/meshes; **response** = erase keys) · Logical (access control, algorithms, protocols of 3–10 messages, each step = API call; the API is the only interface; "economy prevails security" → hundreds of functions) · Environmental (guards, cameras) · Operational (procedures).
+
+**APIs.** Ready-made: PKCS #11 (RSA), MSCAPI, IBM CCA. Extensible: SafeNet FM (modify all), IBM UDX (add only), nCipher SEE (runs alongside nCore).
+
+**Key hierarchy.** Master/root (in HSM, rare use and renewal, encrypts/derives transport keys) → transport/session (each session, encrypt operational keys) → operational/data (frequent, user data). Why: limited HSM memory + limit the use of sensitive keys (less ciphertext).
+
+**Typing.** Implicit (type from context/register; wrong key → wrong decryption) · Rigorous (all metadata bound to the key) · Key separation (same-form keys with different purposes not interchangeable). **IBM CCA control vector**: 64-bit type, key under $KM \oplus CV$, CV in plaintext; wrong CV → wrong key.
+
+**3 API problem classes → attacks.**
+1. Key integrity: VSM known key, two-time type, MITM, conjuring keys, 3DES binding.
+2. Parameter checking (PIN): decimalisation table, ANSI X9.8, EMV secure messaging.
+3. Policy enforcement: PKCS #11 ("set of functions for one-user tokens").
+
+| Attack | Trick | Result / number |
+|---|---|---|
+| VSM known key | `CombineKeyParts(E(KMT1),E(KMT1))` | $E_{KM}(0)$ → export $KPD$ → PIN of any PAN |
+| VSM two-time type | `InsertKey(PAN)`, `ReEncrypt(…, E_KM(KPD))` | $E_{KPD}(PAN)$ = PIN; **encrypted data still sensitive**; VSM 9 types / 9 master keys |
+| Meet-in-the-middle | $2^{16}$ keys encrypt test vector | $2^{56}/2^{16}=2^{40}$; 8 of 9 VSM types; Prism master key |
+| Conjuring keys | random blob as $E_{KM}(K)$ | parity OK w.p. $2^{-8}$ (DES), $2^{-16}$ (3DES-2); fix: checksum + timestamp |
+| 3DES key binding | halves not bound, MITM on $K_1=K_2$ keys | search $2^{41}$; export key; non-exportable key $2^{112}\to 2^{56}$ |
+| Decimalisation table (known PIN) | zero DT → EPB(0000); $D_i$ = zero DT with 1 where $D_{orig}=i$; 10 calls | digits, not order; $10^4 \to 36$ worst case (3 distinct digits) |
+| DT extended (unknown PIN) | $D_i$: $i\to i-1$; offset digits +1 | positions; ≤ 6 calls (4 distinct digits) |
+| ANSI X9.8 | modify PAN digit by $x$; pass iff $p\oplus x<10$ | $p$ up to low bit; only last 2 digits; $10^4\to 400$ |
+| EMV `SECMSG` | truncation → encryption oracle; non-aligned offset 7, 6, … | one byte per ≤256 queries; $k\cdot 256$ |
+| PKCS#11 wrap/decrypt | `C_WrapKey(K,S)` → `C_Decrypt(K,·)` | sensitive $S$ in clear; fix: separate wrap/decrypt, sticky attrs, trusted wrapping |
+| Weaker key | wrap under RC2-40 / DES-56 | brute-force the wrapper |
+| Related key | $K_2=(K_A\oplus\Delta,K_B,K_C)$ | $P'=D_{K_A\oplus\Delta}(E_{K_A}(P))$ → single-DES per part |
+| Reduced key space | `C_DeriveKey` 40-bit RC2 from 56-bit DES | $2^{40}$ + remaining 16 bits |
+| Public-key | raw RSA small $e$; Trojan public key; private key modification | cube root; wrap under attacker key; tampered blob leaks |
+
+**PIN.** 3624: PIN = DT(truncate($E_{KPD}$(PAN))). Offset = PIN − IPIN (mod 10 per digit). Verification = regenerate + compare with decrypted EPB; clear PIN never a parameter. Example: `3F7C` → `3972` + `4344` = `7216`. PIN blocks against code-book (ECB): ECI-2 `pppprrrrrrrrrrrr`; Visa-3 `ppppFxxxxxxxxxxx`; ANSI X9.8 = `ZlppppffffffffFF` ⊕ `ZZZZaaaaaaaaaaaa`.
+
+**PKCS#11.** Slot → token → session (SO / User PIN) → objects (handles) with attributes. `CKA_SENSITIVE` (no plaintext; only false→true), `CKA_EXTRACTABLE` (may be wrapped; only true→false), `CKA_WRAP/UNWRAP`, `CKA_ENCRYPT/DECRYPT`, `CKA_DERIVE`, `CKA_WRAP_WITH_TRUSTED` + `CKA_TRUSTED`. Formal verification finds pure API attacks (Steel, Tookan).
+
+**TPM (background).** Platform root of trust; secure storage + simple crypto. PCR extend $PCR\leftarrow H(PCR\Vert m)$ (no direct write). Measured boot (record) vs secure boot (enforce signatures). Sealing = decrypt only if PCRs match. Quote = $\text{Sign}_{AK}(\text{PCRs},\text{nonce})$ + log. EK = TPM identity; AK/AIK signs quotes; SRK = storage root.
+
+**New challenges.** CaaS (PayPal, Amazon Payments, Google Checkout): tri-lateral logic flaws (price change, free shopping); partial views, public APIs, vague docs. Cloud HSMs. Mobile apps misuse crypto APIs; TPM/SC/SIM too weak → special coprocessors (biometrics). YubiKey, YubiHSM; YubiHSM 0.9.8 beta: AEAD keys leak via `AES_ECB_BLOCK_ENCRYPT` + `YSM_AEAD`.
+
+**FIPS 140.** 140-1 (11.1.1994), 140-2 (25.5.2001), 140-3 approved 22.3.2019 (refs ISO/IEC 19790:2012, testing ISO/IEC 24759:2017, SP 800-140A–F). 11 areas, 4 levels:
+- **L1** no physical security, ≥ 1 approved function, software;
+- **L2** tamper evidence, role-based authentication, CC-evaluated OS (EAL2), smart card;
+- **L3** tamper detection + response, identity-based authentication, keys entered encrypted or split knowledge, Luna CA3;
+- **L4** + environmental failure protection/testing, formal model, IBM 4758 / PCIXCC.
+
+140-3 draft 1 (13.7.2007): 5 levels; authentication 1 roles, 2 role/identity, 3 identity, 4–5 two-factor; non-invasive 1–2 none, 3 timing, 4 SPA/DPA, 5 EM; continuous RBG tests. Draft 2 (11.12.2009): back to 4 levels, firmware modules, software ≤ L2, no formal model at L4. Final changes: normal vs degraded mode, control output interface, self-initiated crypto output, disjoint vs encompassing signatures, non-invasive (SPA/DPA), fault-detection self-tests, lifecycle assurance. Effective 6 months, 140-3 testing 18 months after approval.
+
+**Common Criteria.** ISO/IEC 15408, EAL1–7, protection profiles; any IT product (FIPS 140 = crypto modules only).
+
+**Conclusions.** Limited functionality → easier to verify; dedicated circuits → faster; no absolute security, cost of attack ↑; banking APIs bad against insiders; many standards → errors; certification interpretation tricky.

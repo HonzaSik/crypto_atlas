@@ -1,0 +1,16 @@
+import type { ChapterMeta } from './types.ts'
+
+export const chapters: ChapterMeta[] = [
+  { slug: 'rng', number: 1, title: 'Random Number Generation', short: 'RNG', description: 'TRNG, (CS)PRNG, entropy, whitening, testing, famous RNG failures.', sources: ['PV079_2026_L01_RNG.pdf', 'PV079_2026_L01_RNG_extended.pdf', 'additional_materials/RNG.pdf'] },
+  { slug: 'hash-mac', number: 2, title: 'Hash Functions, MACs & Authentication', short: 'Hash & MAC', description: 'Hash properties, Merkle–Damgård vs sponge, SHA family, MAC/HMAC, AEAD, integrity and authenticity.', sources: ['PV079_2026_L04_authentication.pdf'] },
+  { slug: 'block-ciphers', number: 3, title: 'Block Ciphers, Modes & Padding', short: 'Block ciphers', description: 'DES, AES, modes of operation, padding and padding oracles.', sources: ['PV079_2026_L02_block_ciphers.pdf', 'PV079_2026_L02_block_ciphers_extended.pdf', 'additional_materials/Block.pdf'] },
+  { slug: 'stream-ciphers', number: 4, title: 'Stream Ciphers', short: 'Stream ciphers', description: 'LFSRs, keystream generators, RC4, ChaCha20, nonce reuse.', sources: ['PV079_2026_L03_stream_ciphers.pdf', 'PV079_2026_L03_stream_ciphers_extended.pdf', 'additional_materials/Stream.pdf'] },
+  { slug: 'public-key', number: 5, title: 'Public-Key Cryptography, RSA & ECC', short: 'Public key', description: 'RSA, DSA/ECDSA, elliptic curves, digital signatures, key sizes and security levels.', sources: ['PV079_2026_L05_public_key_cryptography.pdf', 'additional_materials/PKC.pdf', 'additional_materials/RSA.pdf', 'additional_materials/Elliptic_curves.pdf'] },
+  { slug: 'protocols', number: 6, title: 'Cryptographic Protocols & Key Establishment', short: 'Protocols', description: 'Entity authentication, challenge–response, key transport vs agreement, attacks and fixes.', sources: ['PV079_2026_L06and07_protocols_final_CORRECTED.pdf', 'additional_materials/Key_establishment.pdf'] },
+  { slug: 'pki-tls', number: 7, title: 'Certificates, PKI & TLS', short: 'PKI & TLS', description: 'Public-key certification, X.509, trust models, revocation, TLS and real systems.', sources: ['additional_materials/Certificates.pdf', 'additional_materials/TLS_and_systems.pdf'] },
+  { slug: 'side-channels', number: 8, title: 'Side-Channel Attacks', short: 'Side channels', description: 'Timing, power analysis (SPA/DPA/CPA), fault attacks and countermeasures.', sources: ['PV079_2025_L08_side-channel.pdf'] },
+  { slug: 'smartcards', number: 9, title: 'Smartcards & Secure Elements', short: 'Smartcards', description: 'Smartcard architecture, JavaCard, APDU, secure channels, applications.', sources: ['PV079_2026_L12_smartcards.pdf'] },
+  { slug: 'hsm', number: 10, title: 'HSMs, Crypto APIs, PKCS#11 & TPM', short: 'HSM & APIs', description: 'Hardware security modules, PKCS#11, API attacks, TPM.', sources: ['PV079_2026_L10_HSMcrypto.pdf'] },
+  { slug: 'cryptanalysis', number: 11, title: 'Cryptanalysis', short: 'Cryptanalysis', description: 'Attack models, generic attacks, differential/linear cryptanalysis, complexity.', sources: ['PV079_2026_L11_Cryptanal_final.pdf'] },
+  { slug: 'wsn', number: 12, title: 'Wireless Sensor Networks & Privacy', short: 'WSN & privacy', description: 'Key distribution in WSN, secrecy amplification, privacy mechanisms.', sources: ['PV079_2026_L09_WSN_final.pdf'] },
+]

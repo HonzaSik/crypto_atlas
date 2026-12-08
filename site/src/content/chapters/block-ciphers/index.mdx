@@ -1,0 +1,1158 @@
+A **block cipher** is the workhorse of symmetric cryptography: a keyed, invertible transformation of a fixed-size chunk of bits (a *block*, 64 or 128 bits). On its own it can encrypt exactly one block. Everything you actually do with it – encrypting files, network packets, disks, computing MACs – needs a **mode of operation** that says how to chain many block-cipher calls together, and usually a **padding** rule for the last, incomplete block. This chapter follows the lecture: first *what* a block cipher is and how big its key and block must be; then *how* ciphers are built (confusion, diffusion, SPN and Feistel networks); then the two standards that matter – **DES** (and why double DES fails while triple DES survives) and **AES**; and finally the modes **ECB, CBC, CFB, OFB, CTR**, padding, the classic attacks on them (predictable IVs, nonce reuse, padding oracles) and the authenticated modes (GCM, CCM, OCB) and special-purpose modes (XTS, key wrap, CMAC) that you should use in practice.
+
+The single most important lesson of the chapter is on the lecture slide titled *"A good cipher != good encryption"*: AES is an excellent block cipher, yet AES used in the wrong mode (ECB), with a repeated nonce (CTR, GCM) or with a padding oracle (CBC) is completely broken.
+
+## Block cipher fundamentals
+
+### Symmetric encryption ingredients
+
+A conventional (symmetric) encryption scheme has five ingredients: **plaintext**, **secret key**, **encryption algorithm**, **ciphertext** and **decryption algorithm**. Sender and receiver share the same key.
+
+<Definition term="Kerckhoffs' principle">
+
+The security of a cryptosystem must depend only on the secrecy of the **key**, not on the secrecy of the algorithm. Relying on a secret algorithm is called *security by obscurity* and is considered bad practice: algorithms leak (reverse engineering), and only public algorithms receive serious public cryptanalysis.
+
+</Definition>
+
+The lecture (extended slides) classifies cryptographic primitives by their **structure**: keyed vs unkeyed, invertible vs non-invertible, stateful vs stateless, deterministic vs randomized. A block cipher is *keyed, invertible, stateless and deterministic*. The **security requirements** common to all primitives are random-like behaviour, resistance to inversion, key recovery and collisions (where relevant), and *no exploitable structure*.
+
+### A keyed permutation
+
+A **permutation** of a finite set is a one-to-one (bijective) mapping of the set onto itself; every permutation has an inverse. If a function maps $n$-bit strings to $n$-bit strings *and* must be reversible (so that decryption exists), it is automatically a bijection on $\{0,1\}^n$, i.e. a permutation. The key selects *which* permutation is used.
+
+<Definition term="Block cipher">
+
+An $n$-bit block cipher with $k$-bit key is a pair of efficient algorithms
+
+$$
+E : \{0,1\}^k \times \{0,1\}^n \to \{0,1\}^n,\quad C = E_K(P), \qquad D : \{0,1\}^k \times \{0,1\}^n \to \{0,1\}^n,\quad P = D_K(C)
+$$
+
+with $D_K(E_K(P)) = P$ for every key. For each key $K$, $E_K$ is a permutation of $\{0,1\}^n$; the $2^k$ keys select $2^k$ permutations out of the $(2^n)!$ possible ones.
+
+</Definition>
+
+<Definition term="Pseudorandom permutation (PRP)">
+
+A block cipher is *secure* (a PRP) if, for an adversary with limited computational power who does not know the key, $E_K(\cdot)$ (and $D_K(\cdot)$) cannot be distinguished from a permutation chosen **uniformly at random** from all permutations of $\{0,1\}^n$. Ideally the $2^k$ permutations are also "unrelated" to each other.
+
+</Definition>
+
+Why not just *pick* a random permutation and store it? Writing it down as a lookup table (LUT) needs $n \cdot 2^n$ bits ($2^n$ entries of $n$ bits): already for $n = 32$ this is gigabytes (the slides say "4 GB for $n=32$"; exactly, $2^{32}$ entries × 4 bytes = 16 GiB), and for $n=64$ the Handbook gives $64 \cdot 2^{64}$ bits ≈ 148 exabytes. Hence a **compact keyed construction** is needed: a short algorithm, driven by a short key, that *behaves like* a random permutation.
+
+<Callout type="note" title="Why permutations and not random functions?">
+
+Encryption in stream-like modes (CTR, OFB, CFB) never uses $D_K$, so why insist on invertibility? The Handbook's answer: an iterated *non*-invertible round function produces collisions in every round, which accumulate, so the result deviates from a random function. Building a good permutation by iterating simple invertible rounds is much easier than building a good random function.
+
+</Callout>
+
+### Block size
+
+The block size $n$ matters because the whole cipher, for a fixed key, is just a **codebook** of $2^n$ plaintext–ciphertext pairs. Whoever collects the full codebook can decrypt everything *without knowing the key*.
+
+<Definition term="Tabulation (codebook) attack">
+
+The attacker collects known plaintext–ciphertext pairs under one key. With all $2^n$ pairs the permutation is fully known (equivalent to key recovery). With $\mu$ pairs, a random ciphertext can be decrypted by table lookup with probability $\mu / 2^n$.
+
+</Definition>
+
+- Slides: $n \ge 32$ in practice. 32- or 64-bit blocks appear in **lightweight** ciphers (Simon, Speck, Katan – Katan also 48-bit); 64-bit only: **DES, PRESENT, TEA**.
+- Handbook: a 32-bit block "cannot be considered secure in any setting where an attacker can readily collect plaintext–ciphertext pairs"; recommends $n \ge 64$, and **128 (or 256) bits for long-term security**.
+- Small blocks also hurt *modes*: after about $2^{n/2}$ blocks (birthday bound) ciphertext blocks start to repeat and leak information – for 64-bit blocks that is only $2^{32}$ blocks ≈ 32 GiB (**Sweet32**, see the 3DES section).
+
+### Key size and brute force
+
+<Definition term="Brute-force (exhaustive key search)">
+
+Given one or a few known plaintext–ciphertext pairs, try every key until $E_K(P) = C$. Worst case $2^k$ trials, on average $2^{k-1}$. A cipher has a $k$-bit *security level* if no attack is significantly faster than this.
+
+</Definition>
+
+A known-plaintext attack needs about $\lceil k/n \rceil$ blocks to determine the key uniquely (Handbook). Whether brute force is feasible depends on the **implementation speed** and the **attacker's resources**. The extended lecture quantifies both:
+
+**Powerful adversaries (slides):** NSA Utah Data Center ~65 MW, estimated 10 M cores, 1 exaFLOP; supercomputer El Capitan (2025) 1.7 exaFLOPS, whole TOP500 ≈ 7 exaFLOPS; the Bitcoin network ≈ 600 EH/s ($\approx 10^{20}$ hashes/s), 15 GW, ~4 M ASICs; the "community": ~6.5 B smartphones, 2 B PCs, 60–100 M servers.
+
+**Computation model (slides):** AES with AES-NI ≈ 32 cycles per block (2 cycles/byte); SHA-256 with SHA-NI ≈ 4 cycles/byte; a 5 GHz core (0.2 ns/cycle) does about $3\text{–}5 \times 10^8$ AES operations per second.
+
+| Key size | Keys ($2^k$) | Slide status |
+|---|---|---|
+| 56 bit | $10^{16.86}$ | **Broken** (hours, < 1 h for a Bitcoin-scale network) |
+| 64 bit | $10^{19.27}$ | **Broken** |
+| 80 bit | $10^{24.08}$ | **Marginal** |
+| 96 bit | $10^{28.90}$ | Beyond physics |
+| 128 bit | $10^{38.53}$ | Beyond physics |
+
+The slide assumes attackers at $10^{17}$ AES/s ("world"), $10^{18}$ (NSA, El Capitan) and $10^{21}$ (Bitcoin-network-scale).
+
+<Formula title="Brute-force time">
+
+$$
+T_{\text{worst}} = \frac{2^k}{\text{rate}}, \qquad T_{\text{avg}} = \frac{2^{k-1}}{\text{rate}}
+$$
+
+Example: an 80-bit key at $10^{18}$ keys/s: $2^{80} \approx 1.21 \times 10^{24}$, so $T_{\text{worst}} \approx 1.21 \times 10^{6}$ s $\approx 14$ days. A 128-bit key even at $10^{21}$ keys/s: $T_{\text{avg}} = 2^{127}/10^{21} \approx 1.7 \times 10^{17}$ s $\approx 5.4 \times 10^{9}$ years.
+
+</Formula>
+
+<Callout type="warning" title="Reading the slide table">
+
+If you divide $2^k$ by the stated rates yourself you get shorter times than some cells of the slide's table (e.g. 80 bit at $10^{18}$/s is about two weeks, not $10^6$ years). The *status* column is the message to remember: **56 and 64 bits are broken, 80 is marginal, 128 is out of reach**. At the exam, show your own computation with the formula above.
+
+</Callout>
+
+Recommended key lengths: the slides say $\text{keylen} \ge 128$ (earlier slide versions say $\ge 100$, the extended version lists $\ge 64$ as the bare minimum seen in practice: DES, Simon, Speck, Katan, PRESENT use 64-bit or shorter keys). The Handbook: **$k \ge 128$, 256 bits preferred for long-term security**.
+
+<Callout type="exam" title="Why do symmetric ciphers and RSA need very different key sizes? (sample exam question, 4 pts)">
+
+For a good symmetric cipher the **best known attack is brute force**, so security ≈ key length: a 128-bit key gives ~128-bit security. RSA's security rests on **factoring** $n$, for which sub-exponential algorithms (the number field sieve) exist – far faster than trying all keys – and an RSA key has mathematical structure (only products of two primes are valid). Hence ~**3072-bit RSA ≈ 128-bit symmetric** security (2048-bit RSA ≈ 112 bits). Same security level, very different lengths because the best attacks differ.
+
+</Callout>
+
+### Attack models and attacker goals
+
+The Handbook classifies attacks on block ciphers along three axes:
+
+1. **Information available:** ciphertext-only (COA), known-plaintext (KPA), chosen-plaintext (CPA – attacker chooses plaintexts and gets ciphertexts), chosen-ciphertext (CCA – chooses ciphertexts and gets plaintexts), chosen plaintext–ciphertext (both).
+2. **Computational resources** (time, memory, data).
+3. **Goal**, from weakest to strongest: *distinguish* the cipher from a random permutation → deduce *partial information* about plaintext → deduce *new* plaintext–ciphertext pairs / decrypt a *specific* ciphertext → full **key recovery**.
+
+In a **multi-key** setting where the attacker sees one known plaintext under each of $\mu$ different keys, recovering *some* key costs on average about $2^k/(\mu+1)$ trials – another reason for long keys.
+
+<Definition term="Tweakable block cipher">
+
+A block cipher with an extra **public** input, the *tweak* $T$: $C = E_{K,T}(P)$. For each tweak, $E_{K,T}$ must look like an *independent* random permutation, even if the attacker chooses the tweak. Useful when many blocks are encrypted under one key (disk sectors, see XTS). A secure generic construction from an ordinary block cipher: $\tilde E_{K,T}(P) = E_K(T \oplus E_K(P))$. The naive $E_K(P \oplus T) \oplus T$ fails (tweaks $T$ and $T \oplus \Delta$ are related) and $E_{K \oplus T}(P)$ needs related-key security.
+
+</Definition>
+
+<KeyPoints>
+
+- Block cipher = **keyed permutation** $E_K: \{0,1\}^n \to \{0,1\}^n$; secure = indistinguishable from a random permutation (PRP).
+- Explicit permutation table needs $n \cdot 2^n$ bits → compact construction needed.
+- **Block size** bounds codebook and birthday attacks: 64-bit blocks are legacy, use **128**.
+- **Key size** bounds brute force: $2^{k-1}$ trials on average; 56/64 bits broken, 80 marginal, **≥ 128** recommended.
+- Symmetric security ≈ key length (brute force is best attack); RSA needs ~3072 bits for 128-bit security because factoring is sub-exponential.
+- Kerckhoffs: only the key is secret.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-01", "block-ciphers-02", "block-ciphers-25", "block-ciphers-47"]} />
+
+## Confusion, diffusion and SAC
+
+Shannon (1949) named the two properties every cipher must have. The lecture explains each by showing what goes wrong without it.
+
+<Definition term="Confusion">
+
+The relation between the **key** and the ciphertext must be complex and highly **non-linear**: every ciphertext bit should depend on many (ideally all) key bits in a complicated way. Goal: hide the key's influence. Without it, key bits can be guessed **independently** from known plaintext–ciphertext pairs (key-recovery attack).
+
+</Definition>
+
+<Definition term="Diffusion">
+
+The influence of each **plaintext** bit must spread over many (ideally all) ciphertext bits (global mixing). Goal: hide the plaintext's statistical structure. Without it, patterns survive in the ciphertext and **local codebooks** allow plaintext/statistical recovery.
+
+</Definition>
+
+<Compare title="Confusion vs diffusion" left="Confusion" right="Diffusion" rows={[
+  ["Relates", "key → ciphertext", "plaintext → ciphertext"],
+  ["Goal", "hide key influence (non-linear dependency)", "hide plaintext structure (global mixing)"],
+  ["Attack if missing", "key recovery from PT–CT pairs, key bits guessed independently", "plaintext / statistical recovery, patterns visible"],
+  ["Provided by", "non-linear parts: S-boxes (LUTs)", "linear mixing: bit permutations, rotations, matrices (DES E + P, AES ShiftRows + MixColumns)"],
+  ["Lecture slogan", "Weak confusion → easy key recovery", "Weak diffusion → local codebooks"],
+]} />
+
+### Weak confusion: easy key recovery
+
+The lecture's examples assume one known PT–CT pair (e.g. the known header `HTTP/1.1 200 OK` inside HTTPS):
+
+- **No confusion:** $CT[i] = PT[i] \oplus K[i]$. One ciphertext bit depends on one key bit (linear, degree 1). Direct recovery: $K[i] = PT[i] \oplus CT[i]$.
+- **Small confusion:** $CT[i] = F(PT[i], K[i])$ byte-wise. Each key byte can be brute-forced separately: $2^8$ guesses per byte, so a 16-byte (AES-sized) key falls in $16 \cdot 2^8 = 2^{12}$ trials instead of $2^{128}$.
+- **Strong / ideal confusion:** every key bit affects every CT bit highly non-linearly → PT–CT pairs give no local information → full $2^{128}$ search.
+
+### Weak diffusion: local codebooks
+
+Assume the attacker sees the ciphertext of structured data (an encrypted image):
+
+- **No diffusion:** $CT[i] = F(K, PT[i])$: one PT byte ↔ one CT byte, a position-specific local codebook of only 256 entries; identical pixels stay identical, shapes remain visible.
+- **Small diffusion:** $(CT[i], CT[i+1]) = F(K, PT[i], PT[i+1])$: a local codebook of $2^{16} = 65\,536$ pairs – still small; local patterns survive (blurred but recognisable).
+- **Strong / ideal diffusion:** each PT bit spreads into all CT bits; a 1-bit change flips ~50 % of CT bits; ciphertext looks random.
+
+### Linearity is insecure
+
+If every ciphertext bit were an affine function of plaintext and key bits,
+
+$$
+c_j = a_0 \oplus \sum_i a_i P_i \oplus \sum_l b_l K_l ,
+$$
+
+then known PT–CT pairs give **linear equations in the key bits** and Gaussian elimination recovers the key. Adding more linear layers does not help: *linear ∘ linear ∘ linear = linear*. Efficient permutations such as bit permutations and affine maps $M \cdot x + B$ are therefore insecure alone: **non-linear building blocks are needed**.
+
+<Definition term="Strict Avalanche Criterion (SAC)">
+
+Flipping any single input bit changes each output bit with probability 1/2, i.e. about **50 % of the output bits change**. Applied to plaintext bits it means strong diffusion; applied to key bits, strong confusion. A random function $E(K, PT)$ satisfies SAC, so SAC ensures both. It is a common design goal for block ciphers, stream ciphers, hash functions and RNGs.
+
+</Definition>
+
+<Deep title="Handbook: measurable properties of permutations and S-boxes">
+
+The Handbook makes "random-like" precise through properties that a random permutation has and an attackable one lacks:
+
+- **Fixed points** $\pi(x) = x$: a random permutation has one with probability ≈ $1 - 1/e$, but they must be hard to find; $\pi(0) = 0$ is undesirable.
+- **Full diffusion:** every output bit depends on every input bit. A 1-round Feistel network lacks it ($L_{i+1}$ does not depend on $L_i$); it needs 2 rounds.
+- **Differential properties:** the derivative $\Delta_\delta \pi(x) = \pi(x) \oplus \pi(x \oplus \delta)$ should be close to uniform. For S-boxes this is captured by the *difference distribution table* $DDT(\alpha,\beta) = \#\{x : S(x) \oplus S(x \oplus \alpha) = \beta\}$, whose entries (for $\alpha \neq 0$) must be small. Basis of **differential cryptanalysis**.
+- **Linear correlation:** the linear bias $LB(\alpha,\beta) = \#\{x : \alpha \cdot x = \beta \cdot \pi(x)\}/2^n - 1/2$ must be close to 0 for all non-zero masks. Basis of **linear cryptanalysis**.
+- **Algebraic degree:** low degree is a weakness; Keccak's 5-bit $\chi$ S-box has degree 2 (one reason for its 24 rounds).
+- **Slide properties:** identical rounds $\pi = \psi^r$ give $\pi(\psi(x)) = \psi(\pi(x))$ → slide attacks; countered by round constants / distinct round keys.
+
+| S-box | in → out bits | max \|LB\| | max DDT | degree |
+|---|---|---|---|---|
+| Keccak $\chi$ | 5 → 5 | $2^{-2}$ | 8 (of 32) | 2 |
+| DES (S1–S8) | 6 → 4 | up to $20/64 \approx 0.31$ (S5) | 16 (of 64) | 3 |
+| AES / SHARK | 8 → 8 | $2^{-4}$ | 4 (of 256) | 7 |
+
+(Values recomputed exhaustively from the S-box definitions. The Handbook draft's Table 3.1 lists "max DDT 4" for all three and $2^{-3}$ / $2^{-2}$ for the χ / DES bias; for DES, 4 is the value normalised by $2^{m-m'}$, i.e. $16/4$.) The AES S-box has the optimal maximal DDT value (4) for an 8-bit permutation and close-to-optimal linear bias. The DES S-boxes were optimised against differential cryptanalysis, but better ones exist against linear cryptanalysis.
+
+</Deep>
+
+<KeyPoints>
+
+- **Confusion** = key→CT non-linear; missing → key bits recoverable independently (e.g. $16 \cdot 2^8 = 2^{12}$ instead of $2^{128}$).
+- **Diffusion** = PT→CT spreading; missing → local codebooks, visible patterns.
+- Linear/affine ciphers are broken by Gaussian elimination; non-linearity (S-boxes) is essential.
+- **SAC:** 1 flipped input bit → ~50 % output bits flip; gives both confusion and diffusion.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-03", "block-ciphers-04", "block-ciphers-34"]} />
+
+## Round-based design
+
+### Iterated ciphers and key schedule
+
+Since an explicit $2^{128}$-entry permutation is impossible, ciphers are built from **small components** repeated in **rounds**:
+
+- **non-linear substitution**: S-boxes, small lookup tables (4→4, 6→4, 8→8 bits);
+- **linear mixing / permutations**: XOR, AND, rotations, modular addition, bit permutations, matrix multiplication;
+- **key mixing**: XOR of a *round key*.
+
+After sufficiently many rounds $E(K, PT)$ behaves like a random permutation, satisfying SAC, confusion and diffusion.
+
+<Definition term="Key schedule">
+
+The algorithm that derives the **round keys** $RK_0, RK_1, \dots, RK_r$ from the master key. Different round keys avoid symmetry between rounds – with identical round keys extra rounds would add no extra security and the cipher becomes vulnerable to **slide attacks**. For decryption the round keys are needed in reverse order, so they are usually precomputed and stored.
+
+</Definition>
+
+The slides stress the **round operations' roles**: key mixing ($\oplus$ round key) is linear and injects the key but is *not confusion by itself*; the non-linear S-box gives **confusion**; linear mixing (permutations, rotations, matrices) gives **diffusion**.
+
+**Rounds in practice (slides):** the key schedule is a setup cost (switching keys is not free); more rounds = more computation and latency; a regular repeated structure allows pipelining and parallel hardware. Example: **AES-128 vs AES-256: 10 vs 14 rounds (1.4× slower), round-key storage 176 B vs 240 B** (4 extra 16-byte round keys). Design trade-off: security margin ↔ performance ↔ setup/storage cost.
+
+<Callout type="note" title="Related-key attacks (Handbook)">
+
+In a related-key attack the adversary obtains encryptions under $K$ and under $K' = f(K)$ (e.g. $K \oplus \gamma$). If keys are chosen uniformly at random this setting does not arise, so many designers accept simple key schedules; the AES-192/256 key schedule weaknesses (Biryukov–Khovratovich) are of this kind.
+
+</Callout>
+
+### Substitution–permutation network (SPN)
+
+In an SPN every round processes the **whole block**: XOR the round key ("subkey mixing"), push every chunk through an S-box in parallel, then apply a linear layer (bit permutation or matrix) that spreads S-box outputs across the block.
+
+```mermaid
+flowchart TB
+  P["Plaintext block"] --> K0["XOR round key"]
+  K0 --> S["S-box layer: n/m small S-boxes in parallel"]
+  S --> L["Linear layer: permutation / matrix"]
+  L --> R{"more rounds?"}
+  R -->|yes| K0
+  R -->|no| KF["XOR final round key"]
+  KF --> C["Ciphertext block"]
+```
+
+Decryption runs the inverse layers in reverse order, so **S-boxes and linear layer must be invertible**. Examples: AES, SHARK, PRESENT, Serpent; the Keccak-f permutation (SHA-3) is an SPN without a key.
+
+### Feistel network
+
+A **Feistel network** splits the block into halves $L_i, R_i$ and in each round modifies only one half using a round function $F$ of the other half and the round key:
+
+<Formula title="Feistel round">
+
+$$
+L_{i+1} = R_i, \qquad R_{i+1} = L_i \oplus F_{K_i}(R_i)
+$$
+
+Inverse (decryption): $R_i = L_{i+1}, \quad L_i = R_{i+1} \oplus F_{K_i}(L_{i+1})$.
+
+Decryption uses the **same structure with round keys in reverse order** (when the swap after the last round is omitted), and **$F$ never needs to be inverted** – it need not even be a permutation (the DES $F$ is not).
+
+</Formula>
+
+```mermaid
+flowchart TB
+  L0["L_i"] --> X(("XOR"))
+  R0["R_i"] --> F["F with K_i"]
+  F --> X
+  R0 --> L1["L_i+1 = R_i"]
+  X --> R1["R_i+1 = L_i XOR F(R_i)"]
+```
+
+Step through a toy Feistel network below, first encrypting, then decrypting the result with the round keys reversed.
+
+<FeistelStepper />
+
+Feistel design parameters: **block size, key size, number of rounds** (plus the round function and key schedule). Only half the bits change per round, so roughly twice as many rounds are needed as in an SPN. Examples: DES (16 rounds), 3DES, Blowfish, Twofish, Lucifer.
+
+<Compare title="Feistel vs SPN" left="Feistel network" right="SPN" rows={[
+  ["Per round", "F applied to one half, XORed into the other half, halves swapped", "S-boxes + linear layer on the whole block"],
+  ["Invertibility", "round function F need **not** be invertible", "S-boxes and linear layer must be invertible"],
+  ["Decryption", "same circuit/code, round keys reversed", "needs inverse components (e.g. InvSubBytes, InvMixColumns)"],
+  ["Rounds needed", "more (only half the state changes per round)", "fewer"],
+  ["Full diffusion", "after ≥ 2 rounds", "after a few rounds (AES: 2)"],
+  ["Examples", "DES, 3DES, Blowfish, Twofish", "AES (Rijndael), SHARK, PRESENT, Serpent"],
+]} />
+
+<Deep title="Even–Mansour, ARX and other structures (Handbook)">
+
+- **Even–Mansour:** turn a *public* permutation $\pi$ into a block cipher by $EM_K(P) = \pi(P \oplus K) \oplus K$. One whitening key alone ($\pi(P \oplus K)$ or $\pi(P) \oplus K$) is broken by one known pair. Even–Mansour has only $2^{n/2}$ security (with $D$ known pairs the attack costs about $2^n/D$; a birthday-type attack using $\pi(P_1) \oplus EM_K(P_1) = \pi(P_2) \oplus EM_K(P_2)$ when $P_1 \oplus P_2 = K$). AES is an *iterated, key-alternating* design: a round permutation repeated with a round key added before the first round and after every round.
+- **ARX** (Addition mod $2^t$, Rotation, XOR): designs optimised for software; the only non-linear operation is modular addition (carries). Examples: ChaCha20 (512-bit permutation), the block ciphers inside SHA-1/SHA-2, Speck.
+- **IDEA-like** structure: $T_i = F(L_i \oplus R_i)$, $L_{i+1} = L_i \oplus T_i$, $R_{i+1} = R_i \oplus T_i$ – invertible because $L \oplus R$ is preserved (a structural property that must be destroyed by extra key operations).
+
+</Deep>
+
+<KeyPoints>
+
+- Round = key mixing (linear) + S-box (**confusion**) + linear mixing (**diffusion**); repeat until random-like.
+- Key schedule derives distinct round keys (identical round keys → slide attacks).
+- **SPN:** whole block per round, invertible components (AES).
+- **Feistel:** $L_{i+1}=R_i$, $R_{i+1}=L_i \oplus F(R_i)$; F need not be invertible; decryption = same structure with reversed keys (DES).
+- AES-128 vs AES-256: 10 vs 14 rounds, 176 B vs 240 B round keys.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-05", "block-ciphers-35", "block-ciphers-49"]} />
+
+## DES
+
+### Structure
+
+<Definition term="DES (Data Encryption Standard)">
+
+A **Feistel cipher** with **64-bit block**, **56-bit key** (stored as 64 bits including 8 parity bits) and **16 rounds**, standardised as **FIPS PUB 46 (1977)**. An initial permutation IP precedes the rounds and IP$^{-1}$ follows them (believed to simplify the 1970s hardware interface; no security role).
+
+</Definition>
+
+The DES round function $F$ maps 32 bits to 32 bits:
+
+1. **E (expansion):** the 32-bit half is expanded/permuted to **48 bits** (16 bits duplicated).
+2. **Key mixing:** XOR with the **48-bit round key**.
+3. **S-boxes:** **eight 6→4-bit S-boxes** (LUTs) → 32 bits. The outer two input bits select one of four rows, each row a permutation of the 4 inner bits. → **confusion** (the only non-linear part).
+4. **P:** a fixed 32-bit bit permutation (free in hardware: crossing wires) → together with E gives **diffusion**.
+
+**Key schedule:** a permutation splits the 56-bit key into two 28-bit registers, each rotated by 1 or 2 positions per round; each round selects 48 of the 56 bits (a *linear* key schedule). After 16 rounds the registers return to their initial value.
+
+### History
+
+<Timeline items={[
+  { year: "1974", title: "IBM Lucifer", text: "Designed by Horst Feistel's team at IBM (for Lloyd's Bank). Slides: 64-bit block, 128-bit key." },
+  { year: "1976–77", title: "Lucifer → DES", text: "Key reduced to 56 bits; NSA altered the (secret) S-box design – later understood to strengthen them against differential cryptanalysis." },
+  { year: "1977", title: "FIPS PUB 46", text: "DES adopted as US federal standard; de facto world standard, esp. in banking. Slides: 'renewed until 1994'; in fact reaffirmed in 1983, 1988, 1993 and last in 1999 (FIPS 46-3, with 3DES preferred)." },
+  { year: "1990", title: "Differential cryptanalysis", text: "Biham & Shamir. DES resists well (needs $2^{47}$ chosen plaintexts)." },
+  { year: "1992–93", title: "Linear cryptanalysis", text: "Matsui. Best analytic attack: $2^{43}$ known plaintexts – still impractical." },
+  { year: "1996", title: "Timing attacks", text: "Kocher: implementation leaks; first practical victims DES on smartcards." },
+  { year: "1998", title: "EFF Deep Crack", text: "1,856 ASICs, \\$250k: a DES key in 56 hours." },
+  { year: "2004/05", title: "DES withdrawn", text: "Slides: withdrawn 2005; Handbook: 2004 (the withdrawal was announced in 2004 and took effect in 2005)." },
+]} />
+
+The slides' usage summary: DES mainly 1970s–80s, obsolete by the 2000s; **3DES** mainly 1990s–2000s, obsolete by the mid-2010s (removed in TLS 1.3), still in limited banking use.
+
+<Callout type="note" title="Slides vs Handbook on Lucifer">
+
+The slides list Lucifer with a 64-bit block and 128-bit key; the Handbook endnote describes a 48-bit-key version. Several Lucifer variants existed – for the exam the point is: **the key was cut to 56 bits for DES**.
+
+</Callout>
+
+### Security of DES
+
+**Key length is the problem.** The 56-bit key was criticised from the start; the slides' estimates vs real attacks:
+
+| Year | Who | Cost | Time per key |
+|---|---|---|---|
+| 1977 | Diffie & Hellman estimate | \$20 M | 1 day |
+| 1993 | Wiener's design | \$10 M / \$1 M / \$100k | 21 min / 3.5 h / 35 h |
+| 1997 | RSA DES Challenge I (distributed, ~70,000 systems) | – | 96 days |
+| 1998 | EFF "Deep Crack" (1,856 ASICs) | \$250k | 56 h |
+| 2006 | COPACOBANA (FPGA cluster) | \$10k | 9 days |
+
+(The Handbook rounds Wiener's \$1 M machine to "3 hours".) Conclusion on the slides: **DES was broken by its short key, not by theory.**
+
+**Analytic attacks** exploit the internal structure, gather information from many encryptions to recover subkey bits, then brute-force the rest: differential cryptanalysis (Biham–Shamir 1990, $2^{47}$ chosen plaintexts), linear cryptanalysis (Matsui 1992–93, $2^{43}$ known plaintexts), related-key attacks. None is practical on full DES – a brute-force search needs only one known pair – but they showed a **thin security margin**.
+
+<Definition term="Weak and semi-weak keys (DES)">
+
+**4 weak keys** (e.g. all-zero, all-one) make all 16 round keys identical, so encryption equals decryption: $E_K(E_K(x)) = x$. **6 pairs of semi-weak keys** satisfy $E_{K_2}(E_{K_1}(x)) = x$. Irrelevant in practice if keys are chosen at random.
+
+</Definition>
+
+<Callout type="warning" title="Slide inconsistency: weak keys">
+
+The basic slides write $E_K(E_K(x)) = x$ (correct: encrypting twice cancels). The extended slides write "$E_K(x) = x$ (identity encryption)" – this is **not** right: a weak key makes $E_K$ an *involution* (its own inverse), not the identity. Use $E_K(E_K(x)) = x$.
+
+</Callout>
+
+### Side channels: timing
+
+Kocher (1996) showed that the **implementation**, not the design, can leak the key: execution time depends on secret data through **table lookups** (cache) and **conditional branches**. Partial subkey bits leak, the rest is brute-forced. The principle applies to any cipher; the first practical victims were DES on smartcards and embedded devices. Lessons on the slides: *implementation security is as important as algorithm strength* and *do not implement ciphers yourself*.
+
+<KeyPoints>
+
+- DES: Feistel, **64-bit block, 56-bit key, 16 rounds**, 48-bit round keys, E 32→48, **8 S-boxes 6→4** (confusion), P permutation (diffusion).
+- Broken by **brute force** (1998 Deep Crack: 56 h), not by cryptanalysis (diff. $2^{47}$ CP, linear $2^{43}$ KP).
+- 4 weak keys: $E_K(E_K(x)) = x$; 6 semi-weak pairs.
+- Timing attacks (Kocher 1996) attack implementations.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-06", "block-ciphers-24", "block-ciphers-23"]} />
+
+## Multiple encryption
+
+If the key is too short but the cipher itself is good, why not encrypt several times with independent keys?
+
+### Double DES and meet-in-the-middle
+
+**Double DES:** $C = E_{K_2}(E_{K_1}(P))$ with a 112-bit key. It looks like 112-bit security but is not, because of the **meet-in-the-middle (MITM)** attack (Diffie–Hellman).
+
+The idea: the intermediate value $X = E_{K_1}(P) = D_{K_2}(C)$ can be computed **from both ends independently**.
+
+```mermaid
+flowchart LR
+  P["P (known)"] -->|"E_K1, all 2^56 keys"| T["Table: X = E_K1(P)"]
+  C["C (known)"] -->|"D_K2, all 2^56 keys"| Y["Y = D_K2(C)"]
+  T --> M{"X = Y ?"}
+  Y --> M
+  M -->|match| V["Candidate (K1, K2): verify on 2nd pair"]
+```
+
+1. For every $K_1$ (all $2^{56}$): compute $X = E_{K_1}(P_1)$, store $(X, K_1)$ in a table sorted by $X$.
+2. For every $K_2$: compute $Y = D_{K_2}(C_1)$ and look it up in the table.
+3. Each match gives a candidate $(K_1, K_2)$. About $2^{2k}/2^{n} = 2^{112}/2^{64} = 2^{48}$ false candidates survive one pair.
+4. Test candidates on another pair $(P_2, C_2)$: each wrong pair survives with probability $2^{-64}$, so practically only the correct key remains. (The Handbook uses $\lceil 2k/n \rceil + 1$ pairs to be safe.)
+
+<Formula title="Meet-in-the-middle cost on double encryption">
+
+$$
+\text{Time} \approx 2^{k} + 2^{k} = 2^{k+1} \text{ encryptions}, \qquad \text{Memory} \approx 2^{k} \text{ table entries}
+$$
+
+For DES ($k=56$): about $2^{57}$ operations and $2^{56}$ memory → **effective ≈ 57 bits**, barely more than single DES's 56. Brute force on the full 112-bit key would need $2^{112}$. The Handbook states ≈ $3 \cdot 2^k$ encryptions (including verification) and $2^k(k+n)$ bits of memory.
+
+</Formula>
+
+The huge memory ($2^{56}$ entries of 120 bits ≈ 1 exabyte) makes the attack impractical today, but the *theoretical* gain is only one bit, so double DES was **never adopted**.
+
+<Callout type="exam" title="Why is double DES weak? (classic exam question)">
+
+Because of **meet-in-the-middle**: encrypt $P$ under all $2^{56}$ keys $K_1$, decrypt $C$ under all $2^{56}$ keys $K_2$, match the middle values. Cost ≈ $2^{57}$ time + $2^{56}$ memory instead of $2^{112}$, i.e. ≈ 57-bit security for a 112-bit key. The trick works because the two keys act on separate halves of the computation, which can be attacked independently.
+
+</Callout>
+
+### Triple DES
+
+Three encryptions are needed to defeat MITM.
+
+<Definition term="Triple DES (3DES, TDEA)">
+
+**EDE** construction: $C = E_{K_3}(D_{K_2}(E_{K_1}(P)))$, decryption $P = D_{K_1}(E_{K_2}(D_{K_3}(C)))$. 
+- **3-key 3DES (3TDEA, "3DES-3"):** $K_1, K_2, K_3$ independent, 168-bit key. 
+- **2-key 3DES (2TDEA, "3DES-2"):** $K_3 = K_1$: $C = E_{K_1}(D_{K_2}(E_{K_1}(P)))$, 112-bit key. 
+Standardised in NIST SP 800-67. Also possible: EEE, $C = E_{K_3}(E_{K_2}(E_{K_1}(P)))$.
+
+</Definition>
+
+**Why Encrypt–Decrypt–Encrypt?** Backward compatibility: with $K_1 = K_2$ (= $K_3$) the first two operations cancel and EDE becomes **single DES**, so a 3DES device can talk to a legacy DES device. (The Handbook notes this also means $2^{56}$ "weak" 3DES keys.) Security-wise D is as good as E.
+
+| Variant | Key bits | Security (slides) | Remark |
+|---|---|---|---|
+| 2DES | 112 | ≈ 57 bits | MITM, never adopted |
+| 3DES 3-key | 168 | ≈ **112 bits** | MITM on $2 \times$ vs $1 \times$ split: $2^{112}$ |
+| 3DES 2-key | 112 | ≈ **80 bits** (SP 800-57) | van Oorschot–Wiener: $2^{120 - \log_2 t}$ with $t$ known pairs |
+
+- Cost: **3× slower than DES**; one order of magnitude slower in software than modern ciphers.
+- For 2-key 3DES the Handbook gives $2^{120-\log_2 t}$ encryptions with $t$ known plaintexts; with $t = 2^{40}$ this is $2^{80}$, matching the slides' "≈ 80-bit". In banking fewer than $2^{20}$ plaintexts are encrypted per key, so the attack is not practical there.
+
+<Callout type="note" title="Slides vs Handbook vs extended slides on 3DES">
+
+The basic slides: 3-key **≈ 112-bit** security, 2-key **≈ 80-bit**. The extended slides instead say 3-key is "secure (168-bit)" and 2-key "112-bit effective" – these are the *key lengths*, not security levels. The Handbook agrees with the basic slides (MITM on 3-key costs $2^{112}$). Also: the extended slides attribute EEE to Diffie–Hellman and EDE to Merkle, while the Handbook credits 2-key 3DES to Matyas & Meyer and 3-key to Tuchman; and the Handbook writes the keys in the opposite order ($E_{K_1}(D_{K_2}(E_{K_3}(x)))$) – only naming differs.
+
+</Callout>
+
+### Sweet32 and the 64-bit block
+
+Both 3DES variants still have a **64-bit block**. In CBC mode, after about $2^{n/2} = 2^{32}$ blocks under one key, two ciphertext blocks collide with good probability (birthday paradox), and a collision $C_i = C_j$ reveals $P_i \oplus P_j = C_{i-1} \oplus C_{j-1}$. **Sweet32** (2016) exploited this against 3DES (and Blowfish) in TLS and OpenVPN: $2^{32}$ blocks × 8 bytes = **32 GiB** of traffic under one key. Consequences: NIST disallowed 3TDEA for encryption after 2023 (SP 800-131A); the Handbook adds that SP 800-67 Rev. 2 (2017) limited 3-key 3DES to $2^{20}$ blocks per key and removed 2-key 3DES. 3DES remains in legacy financial use.
+
+<BirthdayCalculator />
+
+<KeyPoints>
+
+- **2DES:** MITM → ~$2^{57}$ time + $2^{56}$ memory → ≈ 57-bit security. Never adopted.
+- **3DES EDE:** $C = E_{K_3}(D_{K_2}(E_{K_1}(P)))$; EDE for backward compatibility ($K_1=K_2$ → single DES).
+- 3-key: 168-bit key, ≈ 112-bit security; 2-key: 112-bit key, ≈ 80-bit security.
+- 64-bit block → **Sweet32** birthday attack after ~$2^{32}$ blocks (32 GiB).
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-07", "block-ciphers-08", "block-ciphers-29", "block-ciphers-26"]} />
+
+## AES
+
+### Selection process
+
+<Timeline items={[
+  { year: "1996", title: "DES insecure", text: "NIST: 56-bit DES must be replaced." },
+  { year: "1997", title: "AES call", text: "Open, public competition: 128-bit block, 128/192/256-bit keys." },
+  { year: "1998", title: "Round 1", text: "15 candidates announced." },
+  { year: "1999", title: "Round 2", text: "5 finalists: MARS, RC6, Rijndael, Serpent, Twofish." },
+  { year: "2000", title: "Rijndael chosen", text: "Designed by Joan Daemen and Vincent Rijmen (Belgium)." },
+  { year: "2001", title: "FIPS 197", text: "AES standardised (published Nov 2001, effective 2002 – hence the Handbook's '2002')." },
+  { year: "~2010", title: "AES-NI", text: "Hardware AES instructions ship in Intel CPUs (proposed 2008, first CPUs 2010); AMD and ARM follow." },
+]} />
+
+**NIST evaluation criteria:** *security* (resistance to linear, differential, algebraic cryptanalysis; sound mathematics; ciphertext random-looking / random permutation), *cost* (speed, memory, **royalty-free**), *implementation* (flexibility in key/block sizes and platforms, SW/HW suitability, simplicity). Resistance to **side-channel attacks** (timing, power) was added later.
+
+| Finalist | Security | SW | HW | Memory | Side channels |
+|---|---|---|---|---|---|
+| MARS | High | Moderate | Poor | High | complex, harder to secure |
+| RC6 | Adequate | Fast | Average | Moderate | timing leaks possible |
+| **Rijndael** | High | **Fast** | **Fast** | **Low** | simple structure, good resistance |
+| Serpent | Very high | Slow | Fast | Low | bitslice design, strong |
+| Twofish | Adequate | Moderate | Average | High | key-dependent S-boxes, mixed |
+
+Rijndael won because of the **best balance** of security, efficiency, memory and side-channel resilience (not because it was the most conservative – Serpent had the larger margin).
+
+### Parameters: AES vs Rijndael
+
+<Definition term="AES (Advanced Encryption Standard)">
+
+An **SPN** block cipher with **128-bit block** and **128-, 192- or 256-bit key**, using **10, 12 or 14 rounds** respectively (FIPS 197). It operates on bytes: XOR and multiplication in the finite field $GF(2^8)$.
+
+</Definition>
+
+<Compare title="AES vs Rijndael" left="Rijndael" right="AES" rows={[
+  ["Block size", "**128, 192 or 256 bits**", "**only 128 bits**"],
+  ["Key size", "128, 192, 256 bits", "128, 192, 256 bits (same)"],
+  ["Status", "the academic design by Daemen & Rijmen", "the NIST standard FIPS 197 – a restricted subset of Rijndael"],
+]} />
+
+<Callout type="exam" title="'What is the difference between AES and Rijndael?' [2 pts]">
+
+Answer: **block size**. Rijndael supports 128-, 192- and 256-bit blocks; AES standardises only the **128-bit** block (AES is a subset of Rijndael). The exam description explicitly says that writing about the (identical) key sizes earns nothing – answer exactly what is asked.
+
+</Callout>
+
+The Handbook adds that NIST plans (circa 2027) to standardise a "wide AES-256" with a 256-bit block.
+
+### Round structure
+
+The 128-bit state is a **4 × 4 matrix of bytes**. AES-128 encryption:
+
+1. **AddRoundKey** with $RK_0$ (initial key whitening).
+2. Rounds 1 … 9: **SubBytes → ShiftRows → MixColumns → AddRoundKey**.
+3. Round 10 (final): SubBytes → ShiftRows → AddRoundKey (**no MixColumns**).
+
+So AES-128 uses **11 round keys** of 16 bytes = **176 bytes**.
+
+```mermaid
+flowchart LR
+  P["Plaintext 16 B"] --> A0["AddRoundKey RK0"]
+  A0 --> SB["SubBytes"]
+  SB --> SR["ShiftRows"]
+  SR --> MC["MixColumns"]
+  MC --> AK["AddRoundKey RKi"]
+  AK -->|"rounds 1 to 9"| SB
+  AK --> FSB["Final: SubBytes"]
+  FSB --> FSR["ShiftRows"]
+  FSR --> FAK["AddRoundKey RK10"]
+  FAK --> C["Ciphertext"]
+```
+
+| Step | What it does | Role |
+|---|---|---|
+| **SubBytes** | same 8-bit S-box on each of 16 bytes: inverse in $GF(2^8)$ ($x \mapsto x^{254}$, $0 \mapsto 0$) followed by an affine map over $GF(2)$ (removes fixed points and simple algebraic structure) | **non-linear → confusion** |
+| **ShiftRows** | row $r$ rotated left by $r$ bytes ($r = 0,1,2,3$) | spreads columns across the state (**diffusion**) |
+| **MixColumns** | each column multiplied by the $4 \times 4$ matrix with rows $(02\,03\,01\,01)$, $(01\,02\,03\,01)$, $(01\,01\,02\,03)$, $(03\,01\,01\,02)$ over $GF(2^8)$ | mixes bytes inside a column (**diffusion**); branch number 5: if $\alpha$ input bytes change, ≥ $5-\alpha$ output bytes change |
+| **AddRoundKey** | XOR with 128-bit round key | **key mixing** |
+
+Decryption applies the inverse steps (InvSubBytes, InvShiftRows rotating right, InvMixColumns with matrix rows $(0E\,0B\,0D\,09)$… – slightly more expensive – and AddRoundKey, which is its own inverse) with round keys in reverse order. Each step is essential: without ShiftRows the four columns would never interact.
+
+<Formula title="Multiplication in GF(2^8) (AES)">
+
+Bytes are polynomials over $GF(2)$ modulo $m(x) = x^8 + x^4 + x^3 + x + 1$ (`0x11B`). Addition = XOR. Multiplication by `02` ("xtime"): shift left by one; if the top bit was 1, XOR with `0x1B`.
+
+Example: `57 · 02`: `0x57 = 0101 0111` → shift → `1010 1110 = 0xAE` (top bit was 0). 
+`57 · 03 = 57 · (02 ⊕ 01) = AE ⊕ 57 = 0xF9`. 
+`57 · 04 = AE · 02`: `AE` has top bit 1 → `0x15C ⊕ 0x11B = 0x47`.
+
+</Formula>
+
+**Key schedule (AES-128):** expands the 16-byte key into 44 four-byte words $w[0..43]$ (= 176 bytes). $w[i] = w[i-4] \oplus \text{temp}$ where for $i \equiv 0 \pmod 4$, $\text{temp} = \text{SubWord}(\text{RotWord}(w[i-1])) \oplus \text{Rcon}_{i/4}$ (round constants `01, 02, 04, 08, 10, 20, 40, 80, 1B, 36`), otherwise $\text{temp} = w[i-1]$. AES-192 and AES-256 use 6- and 8-word steps. The slides note **minor weaknesses in the 192/256-bit key schedules** (related-key attacks by Biryukov and Khovratovich) – not a practical threat with random keys.
+
+### Implementation
+
+- **8-bit CPUs (smartcards):** SubBytes = 256-entry table lookup, ShiftRows = byte moves, AddRoundKey = byte XOR, MixColumns = $GF(2^8)$ multiplications via lookups + XORs. Efficient on small processors.
+- **32-bit CPUs:** combine SubBytes, ShiftRows and MixColumns into **4 tables × 256 words (≈ 4 KB, "T-tables")**; each column = 4 lookups + 4 XORs. Very fast software was a key factor in the selection. *But* secret-dependent table lookups leak through cache timing – exactly the Kocher-style side channel.
+- **AES-NI (~2010):** dedicated CPU instructions; constant time and fast (slides: ~2 cycles/byte; Handbook: under 1 cycle/byte on modern CPUs – an order of magnitude faster than table-based software).
+
+### Security of AES
+
+No practical attack on full AES is known. The Handbook lists reduced-round attacks to show the **security margin**: 5-round AES (all key sizes) with $2^8$ chosen plaintexts and $2^{40}$ time; 7 of 10 rounds of AES-128 with $2^{97}$ plaintexts, $2^{99}$ time, $2^{96}$ memory; 9 rounds of AES-256 with $2^{120}$ plaintexts and $2^{203}$ time (the Handbook writes "9 out of 12" but AES-256 has 14 rounds – a typo in the draft). Brute force remains the best attack on full AES.
+
+<KeyPoints>
+
+- AES = Rijndael restricted to **128-bit blocks**; keys 128/192/256 → **10/12/14 rounds**.
+- Round: **SubBytes** (confusion) → **ShiftRows** + **MixColumns** (diffusion) → **AddRoundKey**; initial AddRoundKey; **last round without MixColumns**.
+- $GF(2^8)$ with $x^8+x^4+x^3+x+1$; S-box = inversion + affine map.
+- Chosen in 2000 (FIPS 197, 2001) for best balance of security, speed (SW+HW), memory, side-channel resistance.
+- T-tables (4 KB) fast but cache-timing-prone; AES-NI is fast and constant-time.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-09", "block-ciphers-10", "block-ciphers-11", "block-ciphers-31", "block-ciphers-32"]} />
+
+## Modes of operation
+
+### Why modes are needed
+
+A block cipher encrypts one $n$-bit block. A **mode of operation** specifies how to encrypt messages of arbitrary length with it – and, as the penguin shows, this choice decides whether the result is secure.  The widget below encrypts one picture in ECB, CBC and CTR so you can see the difference.
+
+<ModesVisualizer />
+
+Encrypting each block independently (ECB) maps equal plaintext blocks to equal ciphertext blocks, so the outline of an image survives. The lecture lists **two fixes** – never encrypt $P_i$ directly:
+
+<Compare title="Chaining modes vs stream-like modes" left="Chaining (CBC; CFB is a hybrid)" right="Stream-like (OFB, CTR; CFB)" rows={[
+  ["Idea", "mix each block with the previous result before/after encryption", "encrypt a changing value to get a keystream, XOR with plaintext"],
+  ["Start value", "IV must be **unpredictable** (random)", "IV/nonce must be **unique** (never repeat under one key)"],
+  ["Secret?", "no – IV is public", "no – nonce is public"],
+  ["Padding", "needed (CBC)", "**not needed**"],
+  ["Uses D_K?", "CBC decryption uses $D_K$", "only $E_K$ (encryption = decryption)"],
+  ["Error propagation", "+1 block (CBC)", "none (OFB, CTR) / a few segments (CFB)"],
+  ["Extra benefit", "accumulates message history → used for MACs (CBC-MAC)", "precomputation, random access (CTR)"],
+]} />
+
+Other trade-offs between modes: **parallelism and random access** (encrypt/decrypt or read/write any block independently → speed), **error spread** (local / +1 block / all following), and **integrity**: the classic modes have **none** – their ciphertexts are *malleable* – while **authenticated encryption (AE) modes** (GCM, CCM, OCB) provide it.
+
+<Definition term="Initialization vector (IV) and nonce">
+
+A non-secret value that makes encryption of the same message under the same key produce different ciphertexts. An **IV** for CBC/CFB must be **unpredictable** (random) for each message; a **nonce** ("number used once") for CTR/OFB/GCM must be **unique** per key but may be predictable (e.g. a counter). Both are sent along with the ciphertext.
+
+</Definition>
+
+<Definition term="Malleability">
+
+An attacker can modify a ciphertext so that the plaintext changes in a controlled way without knowing the key (e.g. flipping a ciphertext bit flips the same plaintext bit in CTR). Encryption alone never guarantees integrity – use a MAC or an AEAD mode.
+
+</Definition>
+
+**Standards (slides):** early analysis in the 1970s considered about 16 ways of "wiring" a block cipher, most insecure. NIST standardised:
+
+| Standard | Year | Modes |
+|---|---|---|
+| SP 800-38A | 2001 | ECB, CBC, CFB, OFB, CTR (confidentiality only) |
+| SP 800-38B | 2005 | CMAC (authentication) |
+| SP 800-38C | 2004 | CCM (AEAD) |
+| SP 800-38D | 2007 | GCM, GMAC (AEAD) |
+| SP 800-38E | 2010 | XTS-AES (storage) |
+| SP 800-38F | 2012 | KW / KWP (key wrapping) |
+
+**OCB** is not NIST-standardised but important (patents limited its adoption). (SP 800-38B is not on the slides; it is added here for completeness.)
+
+Notation used below: $P_1, \dots, P_m$ plaintext blocks, $C_1, \dots, C_m$ ciphertext blocks, $C_0 = IV$. (The slides write the same as $C_{-1} = IV$ with blocks from $C_0$ – only the indexing differs.)
+
+### ECB – Electronic Codebook
+
+<Formula title="ECB">
+
+$$
+C_i = E_K(P_i), \qquad P_i = D_K(C_i)
+$$
+
+</Formula>
+
+```mermaid
+flowchart LR
+  P1["P1"] --> E1["E_K"] --> C1["C1"]
+  P2["P2"] --> E2["E_K"] --> C2["C2"]
+  P3["P3"] --> E3["E_K"] --> C3["C3"]
+```
+
+- $P_i = P_j \Rightarrow C_i = C_j$: repetitions and structure visible (images, audio, video).
+- **Deterministic** (no IV): equal messages → equal ciphertexts.
+- Independent blocks: **reorder, replay, cut-and-paste** of blocks go undetected.
+- No integrity (malleable); last short block needs padding.
+- Error: a corrupted ciphertext block garbles **only that block**. Fully parallel, random access.
+- **Safe only for single random/unique blocks** (e.g. encrypting a random key), or testing.
+
+### CBC – Cipher Block Chaining
+
+<Formula title="CBC">
+
+$$
+C_i = E_K(P_i \oplus C_{i-1}), \qquad P_i = D_K(C_i) \oplus C_{i-1}, \qquad C_0 = IV
+$$
+
+</Formula>
+
+```mermaid
+flowchart LR
+  IV["IV"] --> X1(("XOR"))
+  P1["P1"] --> X1
+  X1 --> E1["E_K"] --> C1["C1"]
+  C1 --> X2(("XOR"))
+  P2["P2"] --> X2
+  X2 --> E2["E_K"] --> C2["C2"]
+  C2 --> X3(("XOR"))
+  P3["P3"] --> X3
+  X3 --> E3["E_K"] --> C3["C3"]
+```
+
+```mermaid
+flowchart LR
+  C1["C1"] --> D1["D_K"] --> Y1(("XOR")) --> P1["P1"]
+  IV["IV"] --> Y1
+  C2["C2"] --> D2["D_K"] --> Y2(("XOR")) --> P2["P2"]
+  C1 --> Y2
+  C3["C3"] --> D3["D_K"] --> Y3(("XOR")) --> P3["P3"]
+  C2 --> Y3
+```
+
+- $C_i$ depends on IV and **all** of $P_1 \dots P_i$: a change in $P_i$ changes $C_i$ and all later ciphertext blocks. Hides repetitions. Often called the most secure of the classic modes.
+- **Encryption sequential** (needs $C_{i-1}$), **decryption parallel** (all $C$ are known) and random-access for reading.
+- **Error propagation:** a bit error in $C_i$ → $P_i$ completely garbled + the **same bit flipped in $P_{i+1}$**; $P_{i+2}$ onward correct (self-synchronising).
+- **IV:** known to both sides, **public, unpredictable, never fixed or reused**.
+- Needs **padding**; no integrity (malleable); vulnerable to **padding oracle** attacks → use AEAD.
+- Uses both $E_K$ and $D_K$.
+
+<Callout type="exam" title="CBC error propagation – the formula explains it">
+
+$P_i = D_K(C_i) \oplus C_{i-1}$: $C_i$ goes *through* $D_K$ for block $i$ (avalanche → garbage) but is only *XORed* into block $i+1$ (→ exactly the same bit flips). Every other block is unaffected. The same reasoning gives the **bit-flipping attack**: flipping bit $j$ of $C_{i-1}$ flips bit $j$ of $P_i$ (at the price of garbling $P_{i-1}$); flipping bits of the IV changes $P_1$ cleanly.
+
+</Callout>
+
+### CFB – Cipher Feedback
+
+<Formula title="CFB (full-block, CFB-n)">
+
+$$
+C_i = P_i \oplus E_K(C_{i-1}), \qquad P_i = C_i \oplus E_K(C_{i-1}), \qquad C_0 = IV
+$$
+
+CFB-$s$ (segment size $s \in \{1, 8, 64, 128\}$): a shift register starts as IV; each step encrypts it, XORs the leftmost $s$ bits with the next $s$-bit plaintext segment, and shifts the resulting $s$ ciphertext bits into the register.
+
+</Formula>
+
+```mermaid
+flowchart LR
+  IV["IV"] --> E1["E_K"] --> X1(("XOR"))
+  P1["P1"] --> X1
+  X1 --> C1["C1"]
+  C1 --> E2["E_K"] --> X2(("XOR"))
+  P2["P2"] --> X2
+  X2 --> C2["C2"]
+  C2 --> E3["E_K"] --> X3(("XOR"))
+  P3["P3"] --> X3
+  X3 --> C3["C3"]
+```
+
+- Stream mode for bit- or byte-oriented data (CFB-1, CFB-8, CFB-64, CFB-128); **no padding**.
+- **Only $E_K$** is used, at both ends – feedback is the previous *ciphertext*.
+- Efficiency vs ease of use: with $s \lt n$ it needs $n/s$ cipher calls per $n$ bits (CFB-8 with AES: 16 calls per 16 bytes). Full-block feedback is preferred for security and efficiency.
+- **IV:** public, **unpredictable**.
+- **Error:** bit error in $C_i$ → same bit flipped in $P_i$, then the next $\lceil n/s \rceil$ segments garbled (while the bad segment is in the shift register), then **self-synchronises**. For full-block CFB: $P_i$ bit flip + $P_{i+1}$ garbled.
+- **Encryption sequential, decryption parallel**. Malleable, no integrity.
+- Legacy (OpenPGP); today CTR, GCM, ChaCha20 are used instead.
+
+### OFB – Output Feedback
+
+<Formula title="OFB">
+
+$$
+O_i = E_K(O_{i-1}),\ O_0 = IV; \qquad C_i = P_i \oplus O_i, \qquad P_i = C_i \oplus O_i
+$$
+
+</Formula>
+
+```mermaid
+flowchart LR
+  IV["IV"] --> E1["E_K"] --> O1["O1"]
+  O1 --> E2["E_K"] --> O2["O2"]
+  O2 --> E3["E_K"] --> O3["O3"]
+  O1 --> X1(("XOR"))
+  P1["P1"] --> X1 --> C1["C1"]
+  O2 --> X2(("XOR"))
+  P2["P2"] --> X2 --> C2["C2"]
+  O3 --> X3(("XOR"))
+  P3["P3"] --> X3 --> C3["C3"]
+```
+
+- A **synchronous stream cipher** ("Vernam-style"): the keystream is **independent of the message** → can be **precomputed** before the message is available; encryption = decryption; only $E_K$ used; no padding.
+- **Full-block feedback only (OFB-n).** With $s \lt n$ the keystream falls into short cycles (Davies–Parkin).
+- **IV: unique, not secret.** The same (K, IV) gives the same keystream → **must never be reused**.
+- **Error:** a bit flip in $C_i$ flips **only the same bit of $P_i$** – no propagation (good for noisy channels). But a **lost or inserted bit desynchronises** everything after it: sender and receiver must stay synchronised and need a recovery method.
+- Not parallelisable (each $O_i$ needs $O_{i-1}$), but the keystream is precomputable. Malleable, no integrity.
+
+<Compare title="CFB vs OFB" left="CFB" right="OFB" rows={[
+  ["Feedback", "previous **ciphertext** $C_{i-1}$", "previous **cipher output** $O_{i-1}$ (independent of message)"],
+  ["Precompute keystream", "no (depends on ciphertext)", "**yes**"],
+  ["Bit error in $C_i$", "bit flip in $P_i$ + next $\\lceil n/s \\rceil$ segments garbled", "only the same bit in $P_i$"],
+  ["Lost bit/segment", "self-synchronises after the register refills", "permanent desynchronisation"],
+  ["IV requirement", "unpredictable", "unique (never reuse with same key)"],
+  ["Decryption parallel", "yes", "no (but precomputable)"],
+  ["Segment size", "any $s$ (CFB-1, -8, -128)", "full block only"],
+]} />
+
+### CTR – Counter mode
+
+<Formula title="CTR">
+
+$$
+O_i = E_K(\text{nonce} \,\|\, i), \qquad C_i = P_i \oplus O_i, \qquad P_i = C_i \oplus O_i
+$$
+
+The pair (key, nonce ∥ counter) must **never repeat**. The last block may be truncated – no padding.
+
+</Formula>
+
+```mermaid
+flowchart LR
+  T1["nonce, ctr 1"] --> E1["E_K"] --> X1(("XOR"))
+  P1["P1"] --> X1 --> C1["C1"]
+  T2["nonce, ctr 2"] --> E2["E_K"] --> X2(("XOR"))
+  P2["P2"] --> X2 --> C2["C2"]
+  T3["nonce, ctr 3"] --> E3["E_K"] --> X3(("XOR"))
+  P3["P3"] --> X3 --> C3["C3"]
+```
+
+- Similar to OFB, but encrypts a **counter** instead of feeding back output. Proposed early on, but standardised by NIST only in 2001 (SP 800-38A).
+- **Parallel encryption and decryption**, precomputable keystream, **random access** (decrypt block $i$ alone).
+- Only $E_K$; no padding; **no error propagation** (bit flip in $C_i$ → same bit of $P_i$).
+- Malleable, no integrity → combine with a MAC: **GCM** = CTR + GHASH.
+- Use: high-speed and network encryption. **Not for disk encryption**: rewriting a sector with the same counter = keystream reuse → use **XTS**.
+
+<Callout type="danger" title="Keystream reuse in OFB/CTR (two-time pad)">
+
+If two messages are encrypted with the same key and the same IV/nonce, they use the same keystream $O$:
+
+$$
+C_1 \oplus C_2 = (P_1 \oplus O) \oplus (P_2 \oplus O) = P_1 \oplus P_2 .
+$$
+
+The key cancels; knowing (or guessing) one plaintext reveals the other, and redundancy in natural language often recovers both. This is the same failure as reusing a one-time pad.
+
+</Callout>
+
+<XorPlayground />
+
+### Summary of properties
+
+| Mode | Encryption | Decryption | Error in $C_i$ affects | IV / nonce | Padding | Parallel | Typical use |
+|---|---|---|---|---|---|---|---|
+| **ECB** | $C_i=E_K(P_i)$ | $P_i=D_K(C_i)$ | block $i$ only | none | yes | enc + dec | single-block values (keys), testing |
+| **CBC** | $C_i=E_K(P_i \oplus C_{i-1})$ | $P_i=D_K(C_i)\oplus C_{i-1}$ | $P_i$ garbled, $P_{i+1}$ bit flip | unpredictable, public | yes | dec only | files, legacy TLS |
+| **CFB** | $C_i=P_i\oplus E_K(C_{i-1})$ | $P_i=C_i\oplus E_K(C_{i-1})$ | bit in $P_i$ + next $n/s$ segments | unpredictable, public | no | dec only | streaming, legacy comms |
+| **OFB** | $C_i=P_i\oplus O_i$, $O_i=E_K(O_{i-1})$ | same | same bit only; lost bit → desync | unique | no | no (precompute) | noisy channels |
+| **CTR** | $C_i=P_i\oplus E_K(N\|i)$ | same | same bit only | unique nonce + counter | no | enc + dec | high-speed, random access |
+
+<Callout type="example" title="Worked example: all five modes on a toy cipher">
+
+Toy 4-bit "cipher" (linear, so **insecure** – for arithmetic practice only): $E_K(x) = \text{rotl}_1(x \oplus K)$ (rotate left by 1 bit), $D_K(y) = \text{rotr}_1(y) \oplus K$. Let $K = 0011$, $IV = 0111$, $P_1 = P_2 = 1100$.
+
+- **ECB:** $E(1100) = \text{rotl}(1111) = 1111$ → $C_1 = C_2 = 1111$ (the repetition is visible!).
+- **CBC:** $C_1 = E(1100 \oplus 0111) = E(1011) = \text{rotl}(1000) = 0001$; $C_2 = E(1100 \oplus 0001) = E(1101) = \text{rotl}(1110) = 1101$. Check: $D(0001) \oplus IV = (1000 \oplus 0011) \oplus 0111 = 1100$ ✓.
+- **CFB:** $C_1 = 1100 \oplus E(0111) = 1100 \oplus 1000 = 0100$; $C_2 = 1100 \oplus E(0100) = 1100 \oplus 1110 = 0010$.
+- **OFB:** $O_1 = E(0111) = 1000$, $O_2 = E(1000) = 0111$ → $C_1 = 0100$, $C_2 = 1011$.
+- **CTR** (nonce $10$, 2-bit counter): $O_1 = E(1001) = 0101$, $O_2 = E(1010) = 0011$ → $C_1 = 1001$, $C_2 = 1111$.
+
+Note: CFB and OFB give the same $C_1$ (both are $P_1 \oplus E_K(IV)$) and differ from block 2 on.
+
+</Callout>
+
+<KeyPoints>
+
+- **ECB** leaks equal blocks – use only for single random blocks.
+- **CBC:** $C_i = E_K(P_i \oplus C_{i-1})$; unpredictable IV; padding; enc sequential / dec parallel; error → block $i$ garbled + bit flip in $i+1$.
+- **CFB:** $C_i = P_i \oplus E_K(C_{i-1})$; only $E$; self-synchronising; unpredictable IV.
+- **OFB:** keystream $O_i = E_K(O_{i-1})$; precomputable; no error propagation, but desync on lost bits; unique IV.
+- **CTR:** $C_i = P_i \oplus E_K(N \| i)$; parallel, random access; unique nonce; reuse → $C_1 \oplus C_2 = P_1 \oplus P_2$.
+- None of them provides integrity – all are malleable.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-12", "block-ciphers-13", "block-ciphers-14", "block-ciphers-22", "block-ciphers-38"]} />
+
+## Padding
+
+ECB and CBC can only encrypt whole blocks, so a message whose length is not a multiple of the block size must be **padded**. The padding must be **unambiguously removable** after decryption.
+
+<Definition term="Padding scheme">
+
+A reversible rule that extends a message to a multiple of the block size $b$ bytes, such that the receiver can always tell where the message ends. Stream modes (CFB, OFB, CTR, GCM) do not need padding.
+
+</Definition>
+
+- **Zero padding – unsafe (ambiguous).** A message ending with `…00` cannot be distinguished from padding: is the last 0 data or padding? Works only if the length is transmitted separately or data never ends with a zero byte.
+- **`0x80` + zeros (ISO/IEC 7816-4):** append one byte `80` (a single 1 bit), then `00` bytes up to the block boundary. Unambiguous: strip zeros, then the `80`.
+- **PKCS#7 (recommended; PKCS#5 is the same for 8-byte blocks):** append $p$ bytes each with value $p$, where $1 \le p \le b$. If the message is already a multiple of $b$, a **full extra block** (`10 10 … 10` for $b = 16$) is added – padding is *always* present, otherwise a message ending in `01` would be ambiguous.
+
+<Formula title="PKCS#7 padding length">
+
+$$
+p = b - (L \bmod b), \qquad 1 \le p \le b, \qquad |C| = L + p \ \ (\text{+ IV for CBC})
+$$
+
+Slide example ($b = 16$): `SECURITY!` is 9 bytes `53 45 43 55 52 49 54 59 21`, so $p = 7$: 
+`53 45 43 55 52 49 54 59 21 07 07 07 07 07 07 07`.
+
+A 37-byte message: $37 \bmod 16 = 5$, $p = 11$ (eleven `0B` bytes), padded length 48; with a 16-byte CBC IV the transmitted ciphertext is 64 bytes. A 32-byte message gets 16 bytes of `10` → 48 bytes.
+
+</Formula>
+
+Padding **increases ciphertext size** (up to a whole block). Some techniques avoid the extra block, e.g. **ciphertext stealing** (used in XTS) or simply using a stream mode such as CTR.
+
+<Compare title="Zero padding vs PKCS#7" left="Zero padding" right="PKCS#7" rows={[
+  ["Rule", "append 00 bytes", "append $p$ bytes of value $p$"],
+  ["Unambiguous", "**no** (message may end in 00)", "**yes**"],
+  ["Full block when aligned", "no", "yes – always at least 1 byte"],
+  ["Receiver can check validity", "no", "yes – which enables **padding oracles** if errors leak"],
+]} />
+
+<KeyPoints>
+
+- Padding needed for ECB/CBC; not for CFB/OFB/CTR/GCM.
+- Zero padding is ambiguous; use **PKCS#7** ($p$ bytes of value $p$, $1..b$; full block if aligned) or `80 00…` (ISO/IEC 7816-4).
+- Padding costs up to one block of ciphertext expansion.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-17", "block-ciphers-18", "block-ciphers-27"]} />
+
+## Attacks on modes
+
+The slides' list of key pitfalls: ECB leaks equal blocks and allows reorder/replay; CBC/CFB with predictable IV allow plaintext guessing; OFB/CTR with (K, IV) reuse allow decryption; OFB desynchronises on lost bits; CBC suffers padding oracle attacks; GCM nonce reuse allows forgery; **all classic modes lack integrity** → use AEAD.
+
+### Predictable IV in CBC
+
+Suppose the attacker saw $C_1 = E_K(P_1 \oplus IV_1)$ and wants to test a guess $G$ for the secret block $P_1$ (e.g. "yes"/"no", a PIN). If he can **predict the next IV** $IV_2$ and get his own block encrypted (chosen plaintext), he submits
+
+$$
+P_2 = G \oplus IV_1 \oplus IV_2 \quad\Rightarrow\quad C_2 = E_K(P_2 \oplus IV_2) = E_K(G \oplus IV_1).
+$$
+
+$C_2 = C_1$ **iff** $G = P_1$. Each query tests one guess – devastating for low-entropy secrets. That is why CBC/CFB IVs must be **unpredictable**, not merely unique. (Real incident: **BEAST**, 2011, against TLS 1.0, which used the last ciphertext block of the previous record as the next IV.)
+
+### Bit flipping (malleability)
+
+- **CTR/OFB:** $C_i' = C_i \oplus \Delta \Rightarrow P_i' = P_i \oplus \Delta$ – the attacker changes plaintext bits at will, e.g. `amount=100` → `amount=900` if the position is known.
+- **CBC:** $C_{i-1}' = C_{i-1} \oplus \Delta \Rightarrow P_i' = P_i \oplus \Delta$ (and $P_{i-1}$ becomes garbage). Modifying the IV changes $P_1$ cleanly.
+
+In the lab below, apply the same ciphertext change under CBC and under CTR, then forge a chosen plaintext character.
+
+<CbcCtrBitFlipLab />
+
+Encryption is not authentication: without a MAC the receiver cannot notice.
+
+### Padding oracle attack
+
+<Definition term="Padding oracle">
+
+Any behaviour of the receiver that reveals whether a decrypted ciphertext had **valid padding** – a distinct error message, a different HTTP status, or even a different response **time**. Combined with CBC malleability it lets an attacker decrypt any ciphertext **without the key** (Vaudenay, 2002). It is a chosen-ciphertext attack.
+
+</Definition>
+
+The attack decrypts one block $C_i$ at a time. Let $I = D_K(C_i)$ be the "intermediate" value; the real plaintext is $P_i = I \oplus C_{i-1}$. The attacker sends two-block ciphertexts $(R, C_i)$ with a forged block $R$ in place of $C_{i-1}$; the server computes $P' = I \oplus R$ and checks its PKCS#7 padding.
+
+```mermaid
+sequenceDiagram
+  participant A as Attacker
+  participant S as Server (oracle)
+  Note over A: target block C_i, previous block C_i-1
+  loop guess g = 0..255 for last byte of R
+    A->>S: (R, C_i) with R[15] = g
+    S-->>A: padding valid / invalid
+  end
+  Note over A: valid means I[15] XOR g = 01, so I[15] = g XOR 01
+  Note over A: P_i[15] = I[15] XOR C_i-1[15]
+  Note over A: set R[15] = I[15] XOR 02, attack byte 14 for 02 02, and so on
+```
+
+1. **Last byte.** Set $R$ random and try all 256 values $g$ for $R[15]$. The padding is valid when $P'[15] = I[15] \oplus g = \texttt{01}$, so $I[15] = g \oplus \texttt{01}$ and $P_i[15] = I[15] \oplus C_{i-1}[15]$. (Rare false positive: $P'$ ends with `02 02` by chance – rule it out by changing $R[14]$ and re-querying.)
+2. **Second-to-last byte.** Now force the last byte to `02`: $R[15] = I[15] \oplus \texttt{02}$. Try all $g$ for $R[14]$ until the padding (`02 02`) is valid → $I[14] = g \oplus \texttt{02}$, $P_i[14] = I[14] \oplus C_{i-1}[14]$.
+3. **Continue** with target padding `03 03 03`, … `10 … 10` until all 16 bytes of $I$ (and hence $P_i$) are known.
+4. **Repeat** for every block (for $C_1$ the previous block is the IV).
+
+<Formula title="Padding oracle cost">
+
+At most 256 queries per byte, on average about 128:
+
+$$
+\text{worst case per 16-byte block} = 16 \cdot 256 = 4096 \text{ queries}, \qquad \text{average} \approx 16 \cdot 128 = 2048.
+$$
+
+Linear in the message length instead of $2^{128}$ for brute force.
+
+</Formula>
+
+<Callout type="history" title="Padding oracles in the wild">
+
+Vaudenay described the attack in 2002. It was later found in ASP.NET (2010), in TLS as **Lucky Thirteen** (2013, a *timing* padding oracle in MAC-then-encrypt CBC), and in SSL 3.0 as **POODLE** (2014). TLS 1.3 removed CBC entirely and allows only AEAD modes.
+
+</Callout>
+
+**Countermeasures:** authenticate the ciphertext and verify the MAC **before** decrypting/unpadding (**encrypt-then-MAC**), or use an **AEAD** mode (GCM, CCM, OCB, ChaCha20-Poly1305); return identical, constant-time errors. Simply hiding the error message is not enough if timing still differs.
+
+<Callout type="exam" title="Typical question: what does a padding oracle attack need?">
+
+(1) CBC mode (malleable: changing $C_{i-1}$ predictably changes $P_i$), (2) a padding scheme with checkable structure (PKCS#7), (3) a receiver that **leaks** padding validity (message, status code, timing), (4) **no integrity check before unpadding**. Attacker model: active, chosen-ciphertext queries; no key needed. Result: full plaintext recovery with ≤ 256 queries per byte.
+
+</Callout>
+
+### GCM nonce reuse
+
+Repeating a nonce in GCM reuses the CTR keystream ($C_1 \oplus C_2 = P_1 \oplus P_2$) **and** lets the attacker solve for the authentication key $H$, after which he can **forge** valid tags for arbitrary messages. Nonce uniqueness is therefore even more critical in GCM than in CTR.
+
+<KeyPoints>
+
+- **Predictable CBC/CFB IV** → chosen-plaintext guess test: $P_2 = G \oplus IV_1 \oplus IV_2$, equal ciphertext ⇔ correct guess (BEAST).
+- **OFB/CTR (K, IV) reuse** → $C_1 \oplus C_2 = P_1 \oplus P_2$.
+- **Malleability:** XOR $\Delta$ into $C_i$ (CTR) or $C_{i-1}$ (CBC) → XOR $\Delta$ into plaintext.
+- **Padding oracle:** CBC + PKCS#7 + leaked validity → decrypt byte by byte, ≤ 256 queries/byte; fix: encrypt-then-MAC / AEAD.
+- **GCM nonce reuse** → keystream reuse **and** forgery.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-15", "block-ciphers-16", "block-ciphers-19", "block-ciphers-28", "block-ciphers-41"]} />
+
+## Authenticated and special modes
+
+### AEAD
+
+<Definition term="Authenticated encryption with associated data (AEAD)">
+
+A mode that provides **confidentiality and integrity/authenticity** in one primitive. Encryption takes key, nonce, plaintext and **associated data** (AD: headers that must be authenticated but not encrypted) and outputs ciphertext plus an authentication **tag**; decryption verifies the tag and outputs the plaintext only if it is valid. Examples: **GCM, CCM, OCB, ChaCha20-Poly1305**.
+
+</Definition>
+
+**GCM (Galois/Counter Mode, SP 800-38D):** **CTR encryption + GHASH** authentication, a polynomial MAC over $GF(2^{128})$ with hash key $H = E_K(0^{128})$. With the recommended 96-bit nonce $N$, the counter block $J_0 = N \| 0^{31} \| 1$; data blocks use $J_0+1, J_0+2, \dots$ and
+
+$$
+T = \text{GHASH}_H(A, C) \oplus E_K(J_0).
+$$
+
+Parallel, fast (AES-NI plus carry-less multiplication), no padding, the standard in TLS 1.2/1.3. Requires 128-bit block cipher; **nonce must be unique** (reuse → forgery). Per nonce at most $2^{32}-2$ blocks (≈ 64 GiB). **GMAC** = GCM with no plaintext (only AD) – a MAC.
+
+**CCM (SP 800-38C):** **CBC-MAC + CTR** encryption (MAC computed over the plaintext, then everything CTR-encrypted). Two passes, needs the message length in advance; used e.g. in Wi-Fi (WPA2) and Bluetooth LE.
+
+**OCB:** one pass, parallel, very efficient; not NIST-standardised; patents limited its adoption.
+
+**ChaCha20-Poly1305:** stream cipher + polynomial MAC – an AEAD without a block cipher (covered in the stream-cipher chapter).
+
+<Compare title="Classic modes vs AEAD modes" left="Classic (ECB, CBC, CFB, OFB, CTR)" right="AEAD (GCM, CCM, OCB)" rows={[
+  ["Provides", "confidentiality only", "confidentiality + integrity + authenticity"],
+  ["Tampering", "undetected (malleable)", "detected by tag check"],
+  ["Padding oracle", "possible (CBC)", "not possible (tag verified first)"],
+  ["Associated data", "–", "headers authenticated, not encrypted"],
+  ["Standard", "SP 800-38A", "SP 800-38C (CCM), 38D (GCM)"],
+]} />
+
+### Disk encryption: XTS
+
+Disk encryption has special constraints: ciphertext must be **the same size** as plaintext (no room for IV or tag), each **sector** must be readable and writable independently, and sectors are **rewritten** many times. CTR fails (rewriting a sector reuses its keystream); CBC with a per-sector IV is malleable and leaks.
+
+**XTS-AES (SP 800-38E, IEEE 1619)** is a tweakable-block-cipher mode (XEX with ciphertext stealing). With two keys $K_1, K_2$, sector number $s$ and block index $j$ inside the sector:
+
+$$
+T_j = E_{K_2}(s) \otimes \alpha^{j}, \qquad C_j = E_{K_1}(P_j \oplus T_j) \oplus T_j
+$$
+
+($\otimes$ is multiplication in $GF(2^{128})$, $\alpha$ a fixed element.) Each block position gets its own "tweaked" permutation, so equal plaintext blocks at different positions encrypt differently. **Ciphertext stealing** handles a last partial block without expansion. Limitations: deterministic per position (an attacker who sees the disk twice learns which blocks changed), and **no integrity**. EME2 is another disk mode on the slides (also without integrity).
+
+### MAC modes and key wrap
+
+- **CBC-MAC / CMAC (SP 800-38B), GMAC:** block-cipher-based MACs – CBC's "accumulates message history" property is exactly what makes it a MAC (the last CBC block depends on all blocks).
+- **KW / KWP (SP 800-38F):** key wrapping – deterministic authenticated encryption of key material (keys are random, so no nonce needed).
+
+### Choosing a mode
+
+| Need | Use | Avoid |
+|---|---|---|
+| General data / network encryption | **AES-GCM** (or ChaCha20-Poly1305); unique nonces | CBC without MAC, ECB |
+| Constrained devices, Wi-Fi, BLE | **AES-CCM** | – |
+| Full-disk / storage sectors | **XTS-AES** | CTR (nonce reuse on rewrite) |
+| Encrypt a single random key | ECB is acceptable; better **KW/KWP** | – |
+| Random access to huge files | **CTR** (+ MAC) | CBC encryption (sequential) |
+| Noisy channel, no error propagation | OFB or CTR (+ integrity elsewhere) | CBC, CFB |
+| Message authentication only | **CMAC**, GMAC (or HMAC) | plain CBC-MAC for variable lengths |
+
+<KeyPoints>
+
+- **AEAD** = confidentiality + integrity (+ authenticated headers): **GCM** (CTR + GHASH), **CCM** (CBC-MAC + CTR), **OCB**, ChaCha20-Poly1305.
+- GCM nonce reuse → keystream reuse **and** forgery.
+- **XTS** for disks: tweakable, length-preserving, sector-independent; no integrity.
+- **CMAC/GMAC** for MACs, **KW/KWP** for key wrapping.
+
+</KeyPoints>
+
+<Quiz ids={["block-ciphers-20", "block-ciphers-21", "block-ciphers-43", "block-ciphers-48"]} />
+
+## Exam cheat sheet
+
+**Definitions**
+- Block cipher: $E_K: \{0,1\}^n \to \{0,1\}^n$, a key-selected permutation; secure = PRP (indistinguishable from a random permutation). Explicit table = $n \cdot 2^n$ bits.
+- Kerckhoffs: only the key is secret. Attack models: COA, KPA, CPA, CCA. Goals: distinguish < partial info < decrypt < key recovery.
+- Confusion: key→CT non-linear (S-boxes). Diffusion: PT→CT spreading (linear layer). SAC: flip 1 input bit → ~50 % output bits flip.
+- Tweakable BC: extra public tweak; $\tilde E_{K,T}(P)=E_K(T \oplus E_K(P))$.
+
+**Sizes and security**
+- Brute force: $2^k$ worst, $2^{k-1}$ average; $T = 2^{k-1}/\text{rate}$.
+- 56, 64 bit broken; 80 marginal; ≥ 128 recommended (256 long-term). Block ≥ 64, use 128.
+- Birthday on blocks: collisions after $2^{n/2}$ blocks; 64-bit → $2^{32}$ blocks = 32 GiB (Sweet32).
+- RSA vs symmetric: brute force vs sub-exponential factoring: RSA-3072 ≈ 128-bit, RSA-2048 ≈ 112-bit.
+
+**Structures**
+- Round: key XOR (linear, key injection) + S-box (confusion) + linear mixing (diffusion); key schedule → distinct round keys (slide attacks otherwise).
+- Feistel: $L_{i+1}=R_i$, $R_{i+1}=L_i\oplus F_{K_i}(R_i)$; F need not be invertible; decrypt = same structure, reversed keys.
+- SPN: whole block, invertible S-boxes + linear layer (AES).
+
+**DES / 3DES**
+- DES: Feistel, 64-bit block, 56-bit key (+8 parity), 16 rounds, 48-bit round keys, E 32→48, 8 S-boxes 6→4, P. FIPS 46 (1977). Withdrawn 2005 (book: 2004).
+- Breaks: Deep Crack 1998 (\$250k, 56 h); COPACOBANA 2006 (\$10k, 9 days). Diff. crypt. $2^{47}$ CP, linear $2^{43}$ KP.
+- Weak keys 4: $E_K(E_K(x))=x$; semi-weak pairs 6: $E_{K_2}(E_{K_1}(x))=x$.
+- 2DES: MITM ≈ $2^{57}$ time, $2^{56}$ memory → ≈ 57-bit.
+- 3DES EDE: $C=E_{K_3}(D_{K_2}(E_{K_1}(P)))$; $K_1=K_2$ → single DES (compatibility). 3-key: 168-bit key, ≈ 112-bit sec. 2-key ($K_3=K_1$): 112-bit key, ≈ 80-bit ($2^{120-\log_2 t}$). 3× slower. Disallowed after 2023.
+
+**AES**
+- AES ≠ Rijndael: **block size** (AES 128 only; Rijndael 128/192/256). Keys 128/192/256 → 10/12/14 rounds.
+- Round: SubBytes, ShiftRows, MixColumns, AddRoundKey; initial AddRoundKey; last round no MixColumns. Round keys: 176 B (128), 208 B (192), 240 B (256).
+- $GF(2^8)$ mod $x^8+x^4+x^3+x+1$; xtime: shift, XOR `1B` if overflow. S-box = inverse + affine.
+- Selected 2000, FIPS 197 2001; finalists MARS, RC6, Rijndael, Serpent, Twofish. T-tables 4 KB (cache-timing risk); AES-NI ~2010.
+
+**Modes** ($C_0 = IV$)
+
+| Mode | Enc | Dec | Error in $C_i$ | IV | Pad | Parallel |
+|---|---|---|---|---|---|---|
+| ECB | $E_K(P_i)$ | $D_K(C_i)$ | block $i$ | – | yes | both |
+| CBC | $E_K(P_i\oplus C_{i-1})$ | $D_K(C_i)\oplus C_{i-1}$ | $P_i$ garbled, $P_{i+1}$ bit | unpredictable | yes | dec |
+| CFB | $P_i\oplus E_K(C_{i-1})$ | $C_i\oplus E_K(C_{i-1})$ | bit + $\lceil n/s\rceil$ segm. | unpredictable | no | dec |
+| OFB | $P_i\oplus O_i$, $O_i=E_K(O_{i-1})$ | same | same bit; lost bit = desync | unique | no | no (precomp.) |
+| CTR | $P_i\oplus E_K(N\|i)$ | same | same bit | unique | no | both |
+
+- Only E used: CFB, OFB, CTR (and GCM). CFB-$s$: $n/s$ calls per block. OFB full block only (short cycles otherwise).
+- GCM = CTR + GHASH, $H=E_K(0)$, 96-bit nonce, tag $T = \text{GHASH}_H(A,C)\oplus E_K(J_0)$. CCM = CBC-MAC + CTR. OCB one-pass (patents). XTS: $C_j = E_{K_1}(P_j\oplus T_j)\oplus T_j$, $T_j = E_{K_2}(s)\otimes\alpha^j$, disks. KW/KWP key wrap; CMAC/GMAC MACs.
+- NIST SP 800-38A (2001) ECB–CTR; 38C (2004) CCM; 38D (2007) GCM; 38E (2010) XTS; 38F (2012) KW.
+
+**Padding**
+- Zero padding ambiguous. ISO/IEC 7816-4: `80 00 …`. PKCS#7: $p = b - (L \bmod b)$ bytes of value $p$; full block if aligned. `SECURITY!` → `…21 07×7`.
+
+**Attacks**
+- Predictable IV (CBC/CFB): $P_2 = G\oplus IV_1\oplus IV_2$ → $C_2 = C_1$ iff $G = P_1$ (BEAST 2011).
+- Nonce reuse (OFB/CTR/GCM): $C_1\oplus C_2 = P_1\oplus P_2$; GCM also forgery.
+- Bit flipping: CTR $C_i\oplus\Delta$ → $P_i\oplus\Delta$; CBC $C_{i-1}\oplus\Delta$ → $P_i\oplus\Delta$.
+- Padding oracle (Vaudenay 2002): forge $R$ before $C_i$; valid `01` ⇒ $I[15]=g\oplus 01$, $P_i[15]=I[15]\oplus C_{i-1}[15]$; then `02 02`…; ≤ 256 queries/byte, ≤ 4096/block. Fix: encrypt-then-MAC / AEAD, constant-time errors. (Lucky13 2013, POODLE 2014.)
+- Timing side channel (Kocher 1996): table lookups, branches; use constant-time / AES-NI.
